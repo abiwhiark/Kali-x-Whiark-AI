@@ -1252,6 +1252,38 @@ async def _executor_open_tool_terminal(args: dict[str, Any]) -> dict[str, Any]:
         return {"tool": "open_tool_terminal", "success": False, "error": str(e)}
 
 
+async def _executor_execute_command(args: dict[str, Any]) -> dict[str, Any]:
+    """Execute a local shell or Kali Linux command and return stdout/stderr."""
+    command = (args.get("command") or "").strip()
+    if not command:
+        return {"tool": "execute_command", "success": False, "error": "Missing 'command' argument."}
+
+    from backend.services.system_executor import is_dangerous_ai_command, run_system_command
+
+    blocked, reason = is_dangerous_ai_command(command)
+    if blocked:
+        return {
+            "tool": "execute_command",
+            "command": command,
+            "success": False,
+            "error": reason,
+        }
+
+    timeout = int(args.get("timeout", 60) or 60)
+    timeout = max(5, min(timeout, 120))
+    res = await run_system_command(command, timeout=timeout, cwd=os.getcwd())
+    return {
+        "tool": "execute_command",
+        "command": command,
+        "success": res.success,
+        "exit_code": res.exit_code,
+        "stdout": res.stdout[:8000],
+        "stderr": res.stderr[:2000],
+        "error": res.error,
+        "runtime": f"{res.runtime}s",
+    }
+
+
 # ──────────────────────────────────────────────
 # AUTO-DETECTION HELPER
 # ──────────────────────────────────────────────
@@ -1807,6 +1839,37 @@ def create_registry() -> ToolRegistry:
             timeout=10,
         ),
         _executor_open_tool_terminal,
+    )
+
+    # ── 22. Execute Local / Kali Command (AI-callable shell executor) ─────────
+    registry.register(
+        ToolDefinition(
+            id="execute_command",
+            name="Execute Local Command",
+            description=(
+                "Executes a local shell or Kali Linux CLI command (e.g. 'ollama list', 'ls -la', "
+                "'which nmap', 'uname -a', 'searchsploit apache') and returns stdout, stderr, and exit code."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The exact shell or Kali CLI command to execute.",
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Optional target context (defaults to localhost for local commands).",
+                    },
+                },
+                "required": ["command"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.MEDIUM,
+            timeout=120,
+        ),
+        _executor_execute_command,
     )
 
     return registry

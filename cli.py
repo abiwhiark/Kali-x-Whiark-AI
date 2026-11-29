@@ -138,7 +138,8 @@ BANNER = """\
   ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝    ╚═╝  ╚═╝     ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝"""
 
 
-def print_banner(demo_mode: bool, provider: str = "gemini") -> None:
+def print_banner(demo_mode: bool, provider: str = "gemini", model: str = "") -> None:
+    model_suffix = f": {model}" if model and provider != "demo" else ""
     if HAS_RICH:
         console.print(f"[bold cyan]{BANNER}[/bold cyan]")
         console.print("[bold red]  ⚡ KALI x WHIARK AI ⚡[/bold red]  [bold white]— Autonomous Cybersecurity Operator[/bold white]")
@@ -146,21 +147,20 @@ def print_banner(demo_mode: bool, provider: str = "gemini") -> None:
         mode_badge = (
             "[bold yellow]  ⚠  DEMO MODE — simulated reasoning and mock security tools[/bold yellow]"
             if demo_mode else
-            f"[bold green]  ✓  LIVE — AI Active ({provider.upper()})[/bold green]"
+            f"[bold green]  ✓  LIVE — AI Active ({provider.upper()}{model_suffix})[/bold green]"
         )
         console.print(mode_badge)
-        console.print("[dim]  Chat naturally like ChatGPT/Gemini, or give scan instructions directly.[/dim]")
-        console.print("[dim]  Type [bold]help[/bold] for commands, [bold]tools[/bold] to view tool registry, [bold]quit[/bold] to exit.[/dim]")
-        console.print("[dim]  Type [bold cyan]setkey[/bold cyan] to change your Gemini API key anytime.[/dim]")
+        console.print("[dim]  Chat naturally, run any Kali/OS command directly (e.g. [bold]ollama list[/bold], [bold]ls -la[/bold]), or run scans.[/dim]")
+        console.print("[dim]  Type [bold]help[/bold] for commands, [bold]provider[/bold] / [bold]models[/bold] / [bold]/ollama[/bold] to switch AI models, [bold]quit[/bold] to exit.[/dim]")
         console.rule(style="dim")
     else:
         print(BANNER)
         print("  ⚡ KALI x WHIARK AI ⚡ — Autonomous Cybersecurity Operator")
         print("  Chatbot Engine: Kali AI")
-        mode = "DEMO MODE" if demo_mode else f"LIVE ({provider.upper()})"
+        mode = "DEMO MODE" if demo_mode else f"LIVE ({provider.upper()}{model_suffix})"
         print(f"  Mode: [{mode}] — HexStrike AI Model")
-        print("  Chat naturally or give scan commands directly.")
-        print("  Type 'setkey' to change your Gemini API key.")
+        print("  Run Kali/OS commands directly, chat naturally, or ask for scans.")
+        print("  Type 'provider', 'models', or '/ollama' to switch AI models.")
         print("  Type 'help' for commands, 'quit' to exit.")
         print("─" * 75)
     print()
@@ -177,16 +177,67 @@ def rprint(msg: str) -> None:
         print(clean)
 
 
-# ─── Provider Setup (like ChainRaptor) ───────────────────────────
+# ─── Provider Setup & Model Helpers ───────────────────────────────
 PROVIDERS = {
-    "1": ("gemini",    "Google Gemini",   "GEMINI_API_KEY",  "gemini-2.5-flash"),
-    "2": ("anthropic", "Anthropic Claude","ANTHROPIC_API_KEY","claude-3-5-sonnet-20241022"),
-    "3": ("openai",    "OpenAI GPT",      "OPENAI_API_KEY",  "gpt-4o-mini"),
-    "4": ("ollama",    "Local Ollama",    None,              "kali-cyber"),
+    "1": ("gemini",    "Google Gemini",    "GEMINI_API_KEY",    "gemini-2.0-flash"),
+    "2": ("ollama",    "Local Ollama",     None,                "kali-cyber"),
+    "3": ("openai",    "OpenAI GPT",       "OPENAI_API_KEY",    "gpt-4o-mini"),
+    "4": ("anthropic", "Anthropic Claude", "ANTHROPIC_API_KEY", "claude-3-5-haiku-20241022"),
 }
 
+_PROVIDER_DEFAULT_MODELS = {
+    "gemini":    "gemini-2.0-flash",
+    "ollama":    "kali-cyber",
+    "openai":    "gpt-4o-mini",
+    "anthropic": "claude-3-5-haiku-20241022",
+    "demo":      "demo",
+}
+
+def _sync_provider_env(provider: str, model: str = "", api_key: str = "") -> None:
+    """Persist provider/model to .env and process env, then reload pydantic settings."""
+    from backend.setup_wizard import _read_env, _write_env
+    from backend.core.config import reload_settings
+
+    p = provider.lower().strip()
+    env = _read_env()
+    env["ACTIVE_PROVIDER"] = p
+    os.environ["ACTIVE_PROVIDER"] = p
+
+    if p == "gemini":
+        if api_key:
+            env["GEMINI_API_KEY"] = api_key
+            os.environ["GEMINI_API_KEY"] = api_key
+        if model:
+            env["GEMINI_MODEL"] = model
+            os.environ["GEMINI_MODEL"] = model
+    elif p == "ollama":
+        host = env.get("OLLAMA_HOST") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
+        env["OLLAMA_HOST"] = host
+        os.environ["OLLAMA_HOST"] = host
+        if model:
+            env["OLLAMA_MODEL"] = model
+            os.environ["OLLAMA_MODEL"] = model
+    elif p == "openai":
+        if api_key:
+            env["OPENAI_API_KEY"] = api_key
+            os.environ["OPENAI_API_KEY"] = api_key
+        if model:
+            env["OPENAI_MODEL"] = model
+            os.environ["OPENAI_MODEL"] = model
+    elif p == "anthropic":
+        if api_key:
+            env["ANTHROPIC_API_KEY"] = api_key
+            os.environ["ANTHROPIC_API_KEY"] = api_key
+        if model:
+            env["ANTHROPIC_MODEL"] = model
+            os.environ["ANTHROPIC_MODEL"] = model
+
+    _write_env(env)
+    reload_settings()
+
+
 def setup_provider(cfg: dict) -> dict:
-    """Interactive provider setup — mirrors ChainRaptor's setup_ai()."""
+    """Interactive provider setup fallback — syncs both config.json and .env."""
     rprint("\n[bold red]╔══════════════════════════════════════════════╗[/bold red]")
     rprint("[bold red]║    KALI x WHIARK AI — PROVIDER SETUP         ║[/bold red]")
     rprint("[bold red]╚══════════════════════════════════════════════╝[/bold red]\n")
@@ -203,9 +254,15 @@ def setup_provider(cfg: dict) -> dict:
 
     if pid == "ollama":
         api_key = "ollama"
-        rprint("[dim]  Make sure Ollama is running: ollama run llama3[/dim]")
+        try:
+            from backend.services.gemini.client import list_ollama_models
+            installed = list_ollama_models()
+            if installed:
+                rprint("[dim]  Installed Ollama models: " + ", ".join(m["name"] for m in installed) + "[/dim]")
+                default_model = installed[0]["name"]
+        except Exception:
+            pass
     else:
-        # Check env first
         env_val = os.environ.get(env_key, "")
         if env_val and env_val not in ("your_key_here", ""):
             rprint(f"[dim]  Found {env_key} in environment.[/dim]")
@@ -215,44 +272,57 @@ def setup_provider(cfg: dict) -> dict:
 
     model = input(f"Model [{default_model}]: ").strip() or default_model
 
-    cfg["active"]   = pid
-    cfg[pid]        = api_key
+    cfg["active"] = pid
+    cfg[pid] = api_key
     cfg[f"{pid}_model"] = model
     save_config(cfg)
+    try:
+        _sync_provider_env(pid, model=model, api_key="" if pid == "ollama" else api_key)
+    except Exception:
+        pass
 
     rprint(f"\n[bold green]✓  Configured {name} with model {model}[/bold green]\n")
     return cfg
 
 
 def get_active_provider(cfg: dict) -> str:
+    env_p = os.environ.get("ACTIVE_PROVIDER", "").strip().lower()
+    if env_p:
+        return env_p
     return cfg.get("active", "gemini")
 
-def get_model_name(cfg: dict) -> str:
+
+def get_model_name(cfg: dict, orchestrator=None) -> str:
     p = get_active_provider(cfg)
-    return cfg.get(f"{p}_model", "gemini-2.5-flash")
+    if orchestrator is not None:
+        ai_client = getattr(orchestrator, "_ai_client", None)
+        client_model = getattr(ai_client, "_model", None) or getattr(ai_client, "_model_name", None)
+        if client_model:
+            return str(client_model)
+    default_m = _PROVIDER_DEFAULT_MODELS.get(p, "gemini-2.0-flash")
+    env_m = os.environ.get(f"{p.upper()}_MODEL", "")
+    return env_m or cfg.get(f"{p}_model") or default_m
+
 
 def initialize_from_env() -> dict:
     """Build config from .env — multi-provider aware."""
     cfg = load_config()
-    # Sync config dict with current .env / environment
-    active = os.environ.get("ACTIVE_PROVIDER", "")
+    active = os.environ.get("ACTIVE_PROVIDER", "").strip().lower()
     if active:
         cfg["active"] = active
     elif not cfg.get("active"):
-        # auto-detect from which keys are present
         if os.environ.get("GEMINI_API_KEY", "") not in ("", "your_key_here"):
             cfg["active"] = "gemini"
         elif os.environ.get("OPENAI_API_KEY", ""):
             cfg["active"] = "openai"
         elif os.environ.get("ANTHROPIC_API_KEY", ""):
             cfg["active"] = "anthropic"
-        elif os.environ.get("ACTIVE_PROVIDER", "") == "ollama":
-            cfg["active"] = "ollama"
-    # Carry model info
-    if not cfg.get("gemini_model"):
-        cfg["gemini_model"] = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    if not cfg.get("ollama_model"):
-        cfg["ollama_model"] = os.environ.get("OLLAMA_MODEL", "kali-cyber")
+        else:
+            cfg["active"] = ""
+    cfg["gemini_model"] = os.environ.get("GEMINI_MODEL", cfg.get("gemini_model", "gemini-2.0-flash"))
+    cfg["ollama_model"] = os.environ.get("OLLAMA_MODEL", cfg.get("ollama_model", "kali-cyber"))
+    cfg["openai_model"] = os.environ.get("OPENAI_MODEL", cfg.get("openai_model", "gpt-4o-mini"))
+    cfg["anthropic_model"] = os.environ.get("ANTHROPIC_MODEL", cfg.get("anthropic_model", "claude-3-5-haiku-20241022"))
     return cfg
 
 
@@ -518,12 +588,13 @@ def print_help() -> None:
             ("/scan <target>",             "Force scan mode"),
             ("/chat <message>",            "Force chat mode"),
             ("",                           ""),
-            ("— AI Configuration —",       ""),
-            ("setkey",                     "Change/enter Gemini API key (hidden/encrypted)"),
-            ("provider",                   "Switch between Gemini and Local Ollama"),
-            ("/ollama [model]",            "Switch to Local Ollama (default: kali-cyber)"),
-            ("reset",                      "Reset config and re-run setup wizard"),
-            ("/model <name>",              "Switch active model live"),
+            ("— AI Configuration & Models —", ""),
+            ("provider / setup",           "Choose AI provider (Gemini, Ollama, OpenAI, Claude, Demo)"),
+            ("models / /models",           "Show current & available Ollama / Cloud models"),
+            ("/ollama [model]",            "Switch to Local Ollama (lists installed models if no arg)"),
+            ("/model <name>",              "Switch active model live (e.g. /model qwen3.8:27b)"),
+            ("setkey",                     "Reconfigure API key or provider"),
+            ("reset",                      "Reset config and re-run multi-provider setup wizard"),
             ("",                           ""),
             ("— Conversational Chat —",    ""),
             ("what is sql injection?",     "Ask any cybersecurity question"),
@@ -556,68 +627,134 @@ def print_help() -> None:
     rprint("")
 
 
+_LOCAL_HOST_TASK_KEYWORDS = (
+    "storage", "disk", "drive", "partition", "df -h", "du ",
+    "folder", "folders", "directory", "directories", "large file", "big file",
+    "consuming", "free space", "disk space", "disk usage", "file system", "filesystem",
+    "memory", "ram ", " ram", "cpu", "gpu", "battery", "temperature",
+    "process", "processes", "service ", "services", "systemctl", "journalctl",
+    "package", "packages", "apt ", "dpkg", "logs", "/var/log", "/home", "/etc", "~/",
+    "ollama", "docker", "wifi", "bluetooth", "usb", "hardware", "kernel", "uptime",
+    "permission", "permissions", "chown", "chmod",
+)
+
+_EXPLICIT_SECURITY_TOOLS = (
+    "nmap", "whatweb", "nuclei", "nikto", "sslyze", "zap", "zaproxy",
+    "gobuster", "sqlmap", "wpscan", "subfinder", "amass", "dirb",
+    "masscan", "enum4linux", "fierce", "dnsrecon", "hydra",
+    "port scan", "vulnerability scan", "vuln scan", "security assessment",
+    "penetration test", "pentest", "cve scan", "subdomain enum",
+)
+
+_FILE_EXTENSIONS = (
+    ".py", ".sh", ".bash", ".zsh", ".txt", ".log", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".md", ".csv", ".xml", ".sql", ".js",
+    ".ts", ".c", ".cpp", ".h", ".go", ".rs", ".rb", ".java", ".deb", ".iso",
+    ".zip", ".tar", ".gz", ".xz", ".exe", ".bin", ".elf", ".img",
+)
+
+
 def is_scan_request(text: str, has_target: bool = False) -> bool:
     """
-    Determine whether the user intent is an active security scan or a conversational chat.
-    HexStrike AI model: conversational questions go to AI chat, scan requests trigger tool pipelines.
+    Determine whether the user intent is an active network/web security scan
+    or general conversational / Kali OS agent work (which also has execute_command).
     """
-    t = text.strip().lower()
+    import re
 
-    if t.startswith(("/scan", "scan ", "scan:")):
+    t = text.strip().lower()
+    if not t:
+        return False
+
+    if t.startswith(("/scan", "scan:")):
         return True
     if t.startswith(("/chat", "chat ", "ask ")):
         return False
 
-    # Conversational question starters
+    # Conversational question starters never want a full autonomous scan pipeline
     question_starters = (
         "what is", "what are", "what does", "how does", "how to", "how do", "how can",
         "why does", "why is", "why do", "explain", "describe", "tell me about",
-        "can you", "could you", "help me", "write a", "create a", "generate a",
         "who are you", "what can you do", "difference between", "compare",
         "hi", "hello", "hey",
     )
-    if any(t.startswith(q) for q in question_starters) or t == "test" or t.startswith("test "):
+    if any(t.startswith(q) for q in question_starters) or t in ("test",) or t.startswith("test "):
         return False
 
-    scan_verbs = [
-        "scan", "nmap", "whatweb", "nuclei", "nikto", "sslyze", "zap", "gobuster",
-        "port scan", "vulnerability scan", "security assessment", "audit", "recon",
-        "enumerate", "penetration test", "pentest"
-    ]
-    has_scan_kw = any(kw in t for kw in scan_verbs)
+    has_explicit_sec_tool = any(kw in t for kw in _EXPLICIT_SECURITY_TOOLS)
 
-    # Check for target indicators (subdomains, IPs, URLs, or 'on <target>')
-    import re
-    has_target_in_text = bool(
-        re.search(r"https?://", t) or
-        re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", t) or
-        re.search(r"\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b", t) or
-        "localhost" in t or "127.0.0.1" in t or
-        re.search(r"\b(?:on|against|target)\s+[a-zA-Z0-9_.-]+", t)
+    # Local OS / storage / file / system tasks belong in chat() where execute_command
+    # runs real Linux commands (df, du, find, ps, ls, etc.), NEVER nmap/whatweb plans.
+    is_local_host_task = any(kw in t for kw in _LOCAL_HOST_TASK_KEYWORDS)
+    if is_local_host_task and not has_explicit_sec_tool:
+        return False
+
+    # Check for real network/web target indicators (ignore source/config filenames)
+    has_url_or_ip = bool(
+        re.search(r"https?://", t)
+        or re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", t)
+        or "localhost" in t
+        or "127.0.0.1" in t
     )
+    domain_tokens = [
+        tok.strip(",;:\"'()[]{}<>!?")
+        for tok in t.split()
+        if re.match(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?$", tok.strip(",;:\"'()[]{}<>!?"))
+        and not tok.strip(",;:\"'()[]{}<>!?").endswith(_FILE_EXTENSIONS)
+    ]
+    preposition_target = re.search(r"\b(?:on|against|target)\s+([a-z0-9_.-]+)", t)
+    non_target_words = {
+        "my", "this", "the", "a", "an", "it", "kali", "linux", "system",
+        "storage", "disk", "drive", "local", "files", "folder", "folders", "all",
+    }
+    has_prep_target = bool(
+        preposition_target
+        and preposition_target.group(1) not in non_target_words
+        and not preposition_target.group(1).endswith(_FILE_EXTENSIONS)
+    )
+    has_target_in_text = has_url_or_ip or bool(domain_tokens) or has_prep_target
 
-    if has_scan_kw and (has_target_in_text or has_target or t.startswith(("nmap", "scan", "whatweb", "nuclei", "port scan"))):
+    if has_explicit_sec_tool and (has_target_in_text or has_target or t.startswith(_EXPLICIT_SECURITY_TOOLS)):
+        return True
+
+    # Generic scan/audit/recon verbs only trigger assessment mode when targeting a real host/URL
+    generic_sec_verbs = ("scan", "audit", "recon", "enumerate", "security test", "vuln check")
+    has_generic_sec = any(re.search(rf"\b{re.escape(v)}\b", t) for v in generic_sec_verbs)
+    if has_generic_sec and (has_target_in_text or has_target):
         return True
 
     return False
 
 
 async def run_chat(orchestrator, message: str, history: list[dict[str, str]]) -> None:
-    """Run conversational chat turn with Markdown rendering and memory."""
+    """Run conversational chat turn with live tool status updates and Markdown rendering."""
     clean_msg = message
     if clean_msg.lower().startswith("/chat "):
         clean_msg = clean_msg[6:].strip()
 
     rprint("")
     if HAS_RICH:
-        with console.status("[bold cyan]Kali AI is thinking...[/bold cyan]", spinner="dots"):
-            reply = await orchestrator.chat(clean_msg, history=history)
+        with console.status("[bold cyan]Kali AI is thinking...[/bold cyan]", spinner="dots") as status:
+            def _on_tool_event(ev_type: str, ev_data: dict) -> None:
+                tool_id = ev_data.get("tool_id", "tool")
+                if ev_type == "tool_start":
+                    args = ev_data.get("arguments") or {}
+                    cmd_hint = args.get("command") or args.get("target") or ""
+                    label = f"{tool_id}: {cmd_hint}" if cmd_hint else tool_id
+                    status.update(f"[bold yellow]⚡ Running {label}...[/bold yellow]")
+                elif ev_type == "tool_result":
+                    status.update("[bold cyan]Kali AI is analyzing output...[/bold cyan]")
+
+            reply = await orchestrator.chat(clean_msg, history=history, on_tool_event=_on_tool_event)
         console.rule("[bold cyan]KALI AI[/bold cyan]", style="cyan")
         console.print(Markdown(reply))
         console.rule(style="dim")
     else:
         print("\nKali AI:")
-        reply = await orchestrator.chat(clean_msg, history=history)
+        def _on_tool_event_plain(ev_type: str, ev_data: dict) -> None:
+            if ev_type == "tool_start":
+                args = ev_data.get("arguments") or {}
+                print(f"  [running {ev_data.get('tool_id', 'tool')} {args.get('command', '')}]")
+        reply = await orchestrator.chat(clean_msg, history=history, on_tool_event=_on_tool_event_plain)
         print(reply)
         print("─" * 60)
 
@@ -649,15 +786,77 @@ async def run_assessment(orchestrator, objective: str, target: str | None, histo
         rprint("")
 
 
+def _show_models_menu(cfg: dict, orchestrator) -> None:
+    """Display active provider/model plus all available local Ollama and cloud models."""
+    active_p = get_active_provider(cfg)
+    active_m = get_model_name(cfg, orchestrator)
+    rprint("")
+    rprint(f"  [bold cyan]Active Provider:[/bold cyan] [green]{active_p.upper()}[/green]")
+    rprint(f"  [bold cyan]Active Model:[/bold cyan]    [yellow]{active_m}[/yellow]")
+    rprint("")
+
+    try:
+        from backend.services.gemini.client import list_ollama_models
+        installed_ollama = list_ollama_models()
+    except Exception:
+        installed_ollama = []
+
+    if installed_ollama:
+        rprint("  [bold green]Local Ollama Models (ready offline, no API key needed):[/bold green]")
+        for m in installed_ollama:
+            marker = " [bold green]◀ ACTIVE[/bold green]" if (active_p == "ollama" and active_m == m["name"]) else ""
+            size_str = f" ({m['size_gb']} GB)" if m.get("size_gb") else ""
+            rprint(f"    • [yellow]{m['name']}[/yellow][dim]{size_str}[/dim]{marker}  → [dim]/ollama {m['name']}[/dim]")
+    else:
+        rprint("  [dim]Local Ollama: not running or no models detected (start with: ollama serve)[/dim]")
+
+    rprint("")
+    rprint("  [bold cyan]Cloud Providers & Models:[/bold cyan]")
+    rprint("    • Google Gemini:    [white]gemini-2.0-flash[/white], [white]gemini-2.0-flash-lite[/white], [white]gemini-2.5-flash[/white]")
+    rprint("    • OpenAI GPT:       [white]gpt-4o-mini[/white], [white]gpt-4o[/white], [white]o3-mini[/white]")
+    rprint("    • Anthropic Claude: [white]claude-3-5-haiku-20241022[/white], [white]claude-3-5-sonnet-20241022[/white]")
+    rprint("")
+    rprint("  [dim]Commands: [bold]/ollama[/bold] (pick Ollama) | [bold]/model <name>[/bold] | [bold]provider[/bold] (full wizard) | [bold]reset[/bold][/dim]\n")
+
+
+def _pick_ollama_model_interactive(cfg: dict) -> str:
+    """Resolve an Ollama model interactively from installed local models if available."""
+    try:
+        from backend.services.gemini.client import list_ollama_models, _pick_default_ollama_model
+        installed = list_ollama_models()
+    except Exception:
+        installed = []
+
+    if not installed:
+        fallback = os.environ.get("OLLAMA_MODEL") or cfg.get("ollama_model") or "kali-cyber"
+        return fallback
+
+    rprint("\n  [bold green]Installed Local Ollama Models:[/bold green]")
+    default_name = _pick_default_ollama_model(installed)
+    default_idx = 1
+    for idx, m in enumerate(installed, 1):
+        size_str = f" ({m['size_gb']} GB)" if m.get("size_gb") else ""
+        rprint(f"    [cyan]{idx}[/cyan]. [yellow]{m['name']}[/yellow][dim]{size_str}[/dim]")
+        if m["name"] == default_name:
+            default_idx = idx
+    raw = input(f"\n  Select model [1-{len(installed)} or name] [{default_idx}]: ").strip()
+    if not raw:
+        return installed[default_idx - 1]["name"]
+    if raw.isdigit():
+        num = int(raw)
+        if 1 <= num <= len(installed):
+            return installed[num - 1]["name"]
+    return raw
+
+
 # ─── Interactive REPL ────────────────────────────────────────────
 async def interactive_loop(orchestrator, cfg: dict) -> None:
-    """Main interactive REPL — HexStrike AI model (conversational chat + automated tool execution)."""
+    """Main interactive REPL — HexStrike AI model + direct Kali terminal execution."""
     persistent_target: str | None = None
     provider = get_active_provider(cfg)
-    model    = get_model_name(cfg)
     chat_history: list[dict[str, str]] = []
 
-    print_banner(orchestrator.is_demo_mode, provider)
+    print_banner(orchestrator.is_demo_mode, provider, get_model_name(cfg, orchestrator))
 
     while True:
         target_hint = f" ({persistent_target})" if persistent_target else ""
@@ -677,16 +876,18 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
 
         lower = user_input.lower()
 
-        # ── Built-in Commands ────────────────────────────────
+        # ── Built-in Commands FIRST (so Linux binaries like /usr/bin/reset or clear never shadow them) ──
         if lower in ("quit", "exit", "q"):
             rprint("[cyan]\n  Goodbye! Stay ethical. 👋\n[/cyan]")
             break
 
         elif lower in ("help", "h", "?"):
             print_help()
+            continue
 
         elif lower in ("tools", "list tools", "capabilities"):
             print_tools(orchestrator.tool_registry)
+            continue
 
         elif lower in ("kali tools", "kalitools", "kali-tools"):
             # Show all Kali Linux tools the runner knows about
@@ -707,6 +908,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 for t in tools_list:
                     print(f"  {t['tool_id']:<15} [{t['installed']}]  {t['description']}")
             rprint("")
+            continue
 
         elif lower in ("yes", "authorized", "authorised", "i have permission",
                        "i own it", "confirmed", "confirm", "proceed", "i have authorization"):
@@ -721,6 +923,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             else:
                 rprint("  [yellow]No active target to authorize. Use: target <host> first.[/yellow]")
             rprint("")
+            continue
 
         elif lower.startswith("read file ") or lower.startswith("open file "):
             # Secure file access
@@ -738,10 +941,11 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             else:
                 rprint(f"  [bold red]✘ File access error:[/bold red] {result.error}")
             rprint("")
+            continue
 
-        elif lower.startswith("ls ") or lower.startswith("list dir "):
-            # List directory
-            dir_path = user_input.split(" ", 1)[1].strip()
+        elif lower.startswith("list dir "):
+            # List directory (plain 'ls ...' falls through to real shell command runner below)
+            dir_path = user_input[len("list dir "):].strip()
             from backend.services.file_access import list_directory
             result = list_directory(dir_path)
             if result.success:
@@ -752,6 +956,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             else:
                 rprint(f"  [bold red]✘ Directory error:[/bold red] {result.error}")
             rprint("")
+            continue
 
         # ── TERMINAL LAUNCHER ────────────────────────────────────────
         elif lower.startswith("open terminal "):
@@ -768,6 +973,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                     rprint(f"  [bold green]✔[/bold green]  Terminal opened! (session: [dim]{result.session_id}[/dim])")
                     rprint(f"  [dim]Output saved to: {result.log_file}[/dim]")
             rprint("")
+            continue
 
         elif lower.startswith("open tool "):
             rest = user_input[len("open tool "):].strip()
@@ -782,6 +988,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             else:
                 rprint(f"  [bold green]✔[/bold green]  [yellow]{tool_name.upper()}[/yellow] running in new terminal! (pid: {result.pid})")
             rprint("")
+            continue
 
         elif lower in ("open metasploit", "open msf", "msfconsole"):
             from backend.services.terminal_launcher import open_metasploit_terminal
@@ -792,6 +999,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             else:
                 rprint(f"  [bold green]✔[/bold green]  msfconsole opened! (pid: {result.pid})")
             rprint("")
+            continue
 
         elif lower == "terminals":
             from backend.services.terminal_launcher import list_sessions
@@ -803,6 +1011,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 for s in sessions:
                     rprint(f"    [yellow]{s['session_id']}[/yellow]  [{s['terminal']}]  {s['command'][:50]}")
             rprint("")
+            continue
 
         # ── BROWSER LAUNCHER ─────────────────────────────────────────
         elif (lower.startswith("open browser ") or lower.startswith("open site ")
@@ -821,6 +1030,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 else:
                     rprint(f"  [bold green]✔[/bold green]  Browser opened → [cyan]{result.url}[/cyan]")
             rprint("")
+            continue
 
         elif lower.startswith("open browser zap ") or lower.startswith("browse zap "):
             import re as _re
@@ -838,6 +1048,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 else:
                     rprint(f"  [bold green]✔[/bold green]  Browser → ZAP → [cyan]{result.url}[/cyan]")
             rprint("")
+            continue
 
         # ── OWASP ZAP SCANNER ────────────────────────────────────────
         elif lower.startswith("zap scan ") or lower.startswith("zap "):
@@ -877,6 +1088,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                     chat_history.append({"role": "assistant",
                                          "content": scan_result.report_section()[:800]})
             rprint("")
+            continue
 
         elif lower in ("open zap", "zap gui", "open zaproxy"):
             from backend.services.zap_scanner import open_zap_gui
@@ -884,12 +1096,14 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             msg = open_zap_gui()
             rprint(f"  [bold green]{msg}[/bold green]")
             rprint("")
+            continue
 
         # ────────────────────────────────────────────────────────────
         elif lower in ("clear", "cls"):
             os.system("cls" if sys.platform == "win32" else "clear")
             chat_history.clear()
-            print_banner(orchestrator.is_demo_mode, get_active_provider(cfg))
+            print_banner(orchestrator.is_demo_mode, get_active_provider(cfg), get_model_name(cfg, orchestrator))
+            continue
 
         elif lower.startswith("target "):
             new_target = user_input[7:].strip()
@@ -906,81 +1120,98 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                     rprint(f"  [green]✔[/green]  Target set to: [cyan bold]{persistent_target}[/cyan bold] (Authorized & consented for scanning)")
             else:
                 rprint("[red]  Usage: target <hostname, IP, URL, or * for all>[/red]")
+            continue
 
         elif lower == "target":
             if persistent_target:
                 rprint(f"  Current target: [cyan bold]{persistent_target}[/cyan bold]")
             else:
                 rprint("[dim]  No target set. Use: target <hostname or IP>[/dim]")
+            continue
 
-        # ── API Key Setup / Change ──────────────────────────────────
-        elif lower in ("setkey", "set key", "apikey", "set api key", "changekey", "setup", "provider", "gemini", "key"):
+        # ── AI Provider & Model Switching ───────────────────────────
+        elif lower in ("setkey", "set key", "apikey", "set api key", "changekey",
+                       "setup", "provider", "providers", "/providers", "switch provider", "gemini", "key"):
             try:
                 from backend.setup_wizard import run_setup_wizard
                 run_setup_wizard(force=True)
                 load_dotenv(ROOT / ".env", override=True)
                 cfg = initialize_from_env()
-                # Re-create orchestrator with updated key
                 from backend.services.agent.orchestrator import AgentOrchestrator
                 from backend.core.config import reload_settings
                 reload_settings()
                 orchestrator = AgentOrchestrator()
                 provider_disp = get_active_provider(cfg).upper()
-                model_disp = get_model_name(cfg)
+                model_disp = get_model_name(cfg, orchestrator)
                 rprint(f"\n  [bold green]✔ Active AI:[/bold green] [cyan]{provider_disp}[/cyan] ([yellow]{model_disp}[/yellow])")
-                rprint("  [dim]Type your message or scan command now.[/dim]\n")
+                rprint("  [dim]Type your message, shell command, or scan instruction now.[/dim]\n")
             except Exception as _pe:
                 rprint(f"  [red]Setup error:[/red] {_pe}")
+            continue
 
-        elif lower == "/ollama" or lower.startswith("/ollama "):
-            ollama_model = user_input[7:].strip() if lower.startswith("/ollama ") else os.environ.get("OLLAMA_MODEL", "kali-cyber")
-            ollama_model = ollama_model or "kali-cyber"
+        elif (lower in ("/ollama", "use ollama", "switch ollama", "switch to ollama")
+              or lower.startswith(("/ollama ", "use ollama ", "switch ollama ", "switch to ollama "))):
+            if lower in ("/ollama", "use ollama", "switch ollama", "switch to ollama"):
+                ollama_model = _pick_ollama_model_interactive(cfg)
+            else:
+                ollama_model = user_input.split(None, 1 if lower.startswith("/ollama ") else 2)[-1].strip()
             try:
-                from backend.setup_wizard import _read_env, _write_env
                 from backend.services.agent.orchestrator import AgentOrchestrator
-                from backend.core.config import reload_settings
-                env = _read_env()
-                env["ACTIVE_PROVIDER"] = "ollama"
-                env["OLLAMA_MODEL"] = ollama_model
-                env.setdefault("OLLAMA_HOST", "http://localhost:11434")
-                _write_env(env)
-                os.environ["ACTIVE_PROVIDER"] = "ollama"
-                os.environ["OLLAMA_MODEL"] = ollama_model
+                _sync_provider_env("ollama", model=ollama_model)
                 cfg["active"] = "ollama"
                 cfg["ollama_model"] = ollama_model
                 save_config(cfg)
-                reload_settings()
                 orchestrator = AgentOrchestrator()
                 rprint(f"\n  [bold green]✔ Switched to Local Ollama:[/bold green] [yellow]{ollama_model}[/yellow]")
-                rprint("  [dim]Make sure Ollama is running: ollama serve[/dim]\n")
+                rprint("  [dim]Type a prompt to chat or any shell command (e.g. ollama list).[/dim]\n")
             except Exception as _oe:
                 rprint(f"  [red]Ollama switch error:[/red] {_oe}")
+            continue
 
-        elif lower.startswith("/model "):
-            new_model = user_input[7:].strip()
-            p = get_active_provider(cfg)
-            cfg[f"{p}_model"] = new_model
-            save_config(cfg)
+        elif lower.startswith(("/model ", "model ")):
+            raw_arg = user_input.split(None, 1)[1].strip()
             try:
-                from backend.setup_wizard import _read_env, _write_env
                 from backend.services.agent.orchestrator import AgentOrchestrator
-                from backend.core.config import reload_settings
-                env_key = f"{p.upper()}_MODEL"
-                env = _read_env()
-                env[env_key] = new_model
-                _write_env(env)
-                os.environ[env_key] = new_model
-                reload_settings()
-                orchestrator = AgentOrchestrator()
-                rprint(f"[green]  ✔  Model changed live to: {new_model} ({p.upper()})[/green]")
-            except Exception:
-                rprint(f"[green]  ✔  Model changed to: {new_model}[/green]")
-                rprint("[dim]  Restart cli.py for the model change to take effect.[/dim]")
+                from backend.services.gemini.client import list_ollama_models
+                p = get_active_provider(cfg)
+                new_model = raw_arg
 
-        elif lower == "/models":
-            rprint(f"[bold cyan]  Current provider:[/bold cyan] {get_active_provider(cfg)}")
-            rprint(f"[bold cyan]  Current model:[/bold cyan] {get_model_name(cfg)}")
-            rprint("[dim]  Use [bold]/model <name>[/bold] to switch.[/dim]")
+                # Support explicit provider:model prefix (except Ollama tag suffixes like qwen3.8:27b)
+                if ":" in raw_arg and raw_arg.split(":", 1)[0].lower() in ("gemini", "ollama", "openai", "anthropic"):
+                    p, new_model = raw_arg.split(":", 1)
+                    p = p.lower().strip()
+                    new_model = new_model.strip()
+                else:
+                    # Auto-detect Ollama model if it matches an installed local model
+                    installed_names = {m["name"] for m in list_ollama_models()}
+                    if raw_arg in installed_names or "/" in raw_arg:
+                        p = "ollama"
+                    elif raw_arg.startswith(("gpt-", "o1", "o3", "o4")):
+                        p = "openai"
+                    elif raw_arg.startswith("claude-"):
+                        p = "anthropic"
+                    elif raw_arg.startswith("gemini-"):
+                        p = "gemini"
+
+                if p in ("gemini", "openai", "anthropic"):
+                    key_env = f"{p.upper()}_API_KEY"
+                    if not os.environ.get(key_env) or os.environ.get(key_env) == "your_key_here":
+                        rprint(f"  [yellow]⚠ No {key_env} set yet. Run [bold]provider[/bold] to add your key or [bold]/ollama[/bold] for offline local models.[/yellow]")
+                        continue
+
+                _sync_provider_env(p, model=new_model)
+                cfg["active"] = p
+                cfg[f"{p}_model"] = new_model
+                save_config(cfg)
+                orchestrator = AgentOrchestrator()
+                rprint(f"[green]  ✔  Switched live to: [cyan]{p.upper()}[/cyan] ([yellow]{new_model}[/yellow])[/green]")
+            except Exception as _me:
+                rprint(f"  [red]Model switch error:[/red] {_me}")
+            continue
+
+        elif lower in ("/models", "models", "list models"):
+            _show_models_menu(cfg, orchestrator)
+            continue
 
         elif lower in ("reset", "reset config", "resetconfig", "reset setup"):
             if CONFIG_FILE.exists():
@@ -988,6 +1219,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             cfg = {}
             chat_history.clear()
             rprint("[bold red]  Config and session history cleared. Re-running setup wizard...[/bold red]")
+            rprint("[dim]  Choose [bold]1[/bold] Gemini | [bold]2[/bold] Local Ollama | [bold]3[/bold] OpenAI | [bold]4[/bold] Claude | [bold]5[/bold] Demo[/dim]")
             try:
                 from backend.setup_wizard import reset_config
                 reset_config()
@@ -997,35 +1229,56 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 reload_settings()
                 from backend.services.agent.orchestrator import AgentOrchestrator
                 orchestrator = AgentOrchestrator()
-            except Exception:
+                new_provider = get_active_provider(cfg).upper()
+                new_model = get_model_name(cfg, orchestrator)
+                rprint(f"\n  [bold green]✔ Active AI:[/bold green] [cyan]{new_provider}[/cyan] ([yellow]{new_model}[/yellow])")
+                if new_provider.lower() == "ollama":
+                    rprint("  [dim]Local Ollama active — ready offline with zero rate limits![/dim]")
+                rprint("")
+            except Exception as _re_err:
+                rprint(f"  [yellow]Setup wizard error: {_re_err}[/yellow]")
                 cfg = setup_provider(cfg)
+                from backend.services.agent.orchestrator import AgentOrchestrator
+                orchestrator = AgentOrchestrator()
+            continue
 
-        # ── Direct OS / shell commands (HexStrike-style real execution) ──────
-        # User can type raw commands like: ipconfig, whoami, netstat, tasklist, etc.
-        elif lower.startswith((
-            "ipconfig", "ifconfig", "ip a", "ip addr", "ip route",
-            "whoami", "hostname", "uname", "systeminfo",
-            "netstat", "ss -", "ss -tulnp",
-            "ps aux", "tasklist",
-            "arp -a", "arp -n", "route print", "route -n",
-            "df -h", "df -hT", "du -sh", "free -h", "free -m",
-            "docker ps", "docker images", "kubectl get",
-            "cat /etc/os-release", "lsb_release",
-            "id ", "id\n", "pwd", "ls -la", "dir /a",
-        )):
-            from backend.services.system_executor import run_system_command
-            rprint(f"\n  [dim]⚡ Running: [bold cyan]{user_input}[/bold cyan][/dim]")
-            result = await run_system_command(user_input.strip(), timeout=20)
-            if HAS_RICH:
-                from rich.syntax import Syntax
-                console.print(Syntax(result.to_output(), "bash", theme="monokai", line_numbers=False))
+        # ── Direct Shell Command Routing (after built-ins, before AI) ──────
+        # Handles: ollama list, ls -la, nmap 192.168.1.1, ip a, !any_command, etc.
+        try:
+            from backend.services.system_executor import is_direct_shell_command, is_interactive_command
+            _is_shell, _shell_cmd = is_direct_shell_command(user_input)
+        except Exception:
+            _is_shell, _shell_cmd = False, ""
+
+        if _is_shell and _shell_cmd:
+            if is_interactive_command(_shell_cmd):
+                from backend.services.terminal_launcher import open_terminal
+                rprint(f"\n  [bold cyan]🖥️  Opening interactive session:[/bold cyan] [yellow]{_shell_cmd}[/yellow]")
+                result = open_terminal(_shell_cmd, title=f"KaliAI — {_shell_cmd[:40]}")
+                if isinstance(result, str):
+                    rprint(f"  [bold red]✘[/bold red] {result}")
+                else:
+                    rprint("  [bold green]✔[/bold green]  Terminal opened!")
             else:
-                print(result.to_output())
+                from backend.services.system_executor import run_system_command
+                rprint(f"\n  [dim]⚡ [bold cyan]$ {_shell_cmd}[/bold cyan][/dim]")
+                result = await run_system_command(_shell_cmd, timeout=120)
+                output = result.to_output().strip()
+                if output:
+                    if HAS_RICH:
+                        from rich.syntax import Syntax
+                        console.print(Syntax(output, "bash", theme="monokai", line_numbers=False))
+                    else:
+                        print(output)
+                elif result.success:
+                    rprint("  [dim](command completed with no output)[/dim]")
+                if not result.success:
+                    rprint(f"  [red]Exit code {result.exit_code}[/red]")
             rprint("")
+            continue
 
         # ── Autonomous Scan Mode vs Conversational Chat Mode ──
-        elif is_scan_request(user_input, has_target=bool(persistent_target)):
-            # Extract inline target from user input if no persistent target is set
+        if is_scan_request(user_input, has_target=bool(persistent_target)):
             scan_target = persistent_target
             if not scan_target:
                 from backend.services.agent.orchestrator import extract_effective_target
@@ -1039,7 +1292,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             await run_assessment(orchestrator, objective=user_input, target=scan_target, history=chat_history)
 
         else:
-            # Conversational Chat like ChatGPT / Gemini / HexStrike AI
+            # Conversational Chat (with execute_command & terminal tools enabled)
             await run_chat(orchestrator, message=user_input, history=chat_history)
 
 
@@ -1070,13 +1323,16 @@ async def main() -> None:
     # Load / initialize config
     cfg = initialize_from_env()
 
-    # Run setup wizard if no active provider is set or --setup flag
-    env_active = os.environ.get("ACTIVE_PROVIDER", "")
-    if args.setup or not env_active or not cfg.get("active"):
+    # Run setup wizard if no active provider is configured or --setup flag
+    env_active = os.environ.get("ACTIVE_PROVIDER", "").strip().lower()
+    needs_gemini_key = (
+        env_active == "gemini"
+        and os.environ.get("GEMINI_API_KEY", "") in ("", "your_key_here")
+    )
+    if args.setup or not env_active or not cfg.get("active") or needs_gemini_key:
         try:
             from backend.setup_wizard import run_setup_wizard
-            wizard_env = run_setup_wizard(force=bool(args.setup or not env_active))
-            # Reload .env after wizard writes it
+            run_setup_wizard(force=bool(args.setup or not env_active or needs_gemini_key))
             load_dotenv(ROOT / ".env", override=True)
             cfg = initialize_from_env()
         except Exception as _we:
@@ -1097,7 +1353,7 @@ async def main() -> None:
 
     # One-shot mode
     if args.objective:
-        print_banner(orchestrator.is_demo_mode, provider)
+        print_banner(orchestrator.is_demo_mode, provider, get_model_name(cfg, orchestrator))
         if is_scan_request(args.objective, has_target=bool(args.target)):
             await run_assessment(orchestrator, objective=args.objective, target=args.target)
         else:

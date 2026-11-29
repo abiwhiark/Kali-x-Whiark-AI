@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 from backend.core.config import get_settings
@@ -62,7 +63,13 @@ class AIResponse:
 # ── GEMINI CLIENT ─────────────────────────────────────────────────────
 
 # Working Gemini models (in preference order, newest/best first)
+# gemini-2.0-flash is widely available on free tier; 2.5-* may 404 on some regions/keys
 GEMINI_MODELS_FALLBACK = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash-latest",
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-002",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.5-pro",
@@ -75,7 +82,7 @@ class GeminiClient:
     def __init__(self, api_key: str = "", model: str = "") -> None:
         settings = get_settings()
         self._api_key = api_key or settings.GEMINI_API_KEY
-        self._model_name = model or settings.GEMINI_MODEL or "gemini-2.5-flash"
+        self._model_name = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
         self._genai = None
         self._client = None
 
@@ -275,6 +282,7 @@ class GeminiClient:
 
         sdk_response = None
         rest_response = None
+        last_error = ""
         for attempt_model in candidate_models:
             try:
                 if self._client is not None:
@@ -299,6 +307,7 @@ class GeminiClient:
 
             except Exception as e:
                 err = str(e)
+                last_error = err
                 if "404" in err or "no longer available" in err or "NOT_FOUND" in err:
                     logger.warning("Model %s not found (404), trying next model...", attempt_model)
                     continue
@@ -312,8 +321,27 @@ class GeminiClient:
                     logger.warning("Gemini error on %s: %s, trying next...", attempt_model, err[:150])
                     continue
         else:
-            logger.warning("All Gemini models exhausted or rate-limited. Falling back to Demo.")
-            return await DemoClient().chat(messages, tools, system_prompt)
+            logger.warning("All Gemini models failed (%s).", last_error[:150])
+            installed_ollama = list_ollama_models()
+            ollama_hint = (
+                f"\n\nDetected local Ollama models: {', '.join(m['name'] for m in installed_ollama[:5])}\n"
+                f"Run `/ollama {installed_ollama[0]['name']}` to switch immediately!"
+                if installed_ollama
+                else "\nType `/ollama` or `provider` to switch to Local Ollama, OpenAI, or Claude."
+            )
+            key_hint = (
+                "\n- Note: Google AI Studio API keys start with `AIza...` (Vertex/GCP keys return 404 on Gemini REST)."
+                if self._api_key and not self._api_key.startswith("AIza")
+                else ""
+            )
+            return AIResponse(
+                text=(
+                    "⚠️ **All Gemini models failed or returned 404 / rate limit.**\n\n"
+                    f"Last error: `{last_error[:200]}`"
+                    f"{key_hint}{ollama_hint}"
+                ),
+                provider="gemini",
+            )
 
         if rest_response is not None:
             return self._parse_rest_response(rest_response)
@@ -357,48 +385,189 @@ class GeminiClient:
         return result.text
 
 
+# ── SHARED TEXT TOOL-CALL PARSERS ─────────────────────────────────────
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_EXEC_BASH_TAG_RE = re.compile(
+    r"<(?:execute_bash|bash|shell|command)>\s*(.*?)\s*</(?:execute_bash|bash|shell|command)>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def strip_think_blocks(text: str) -> str:
+    """Remove <think>...</think> reasoning blocks if non-empty output remains."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def _parse_json_candidates(text: str) -> list[dict[str, Any]]:
+    """Extract JSON objects from fenced blocks, <tool_call> tags, or balanced braces."""
+    import json
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _try_add(raw_str: str) -> None:
+        s = raw_str.strip()
+        if not s or s in seen:
+            return
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            return
+        if isinstance(obj, dict):
+            seen.add(s)
+            results.append(obj)
+
+    for raw in _TOOL_CALL_TAG_RE.findall(text):
+        _try_add(raw)
+
+    for raw in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
+        _try_add(raw)
+
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(text):
+        brace_pos = text.find("{", idx)
+        if brace_pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, brace_pos)
+            if isinstance(obj, dict):
+                snippet = text[brace_pos:end_pos].strip()
+                if snippet not in seen:
+                    seen.add(snippet)
+                    results.append(obj)
+            idx = max(end_pos, brace_pos + 1)
+        except json.JSONDecodeError:
+            idx = brace_pos + 1
+
+    return results
+
+
+def extract_tool_call_from_text(text: str, valid_names: set[str]) -> dict[str, Any] | None:
+    """
+    Extract a structured tool call from model text output.
+    Supports:
+      - <tool_call>{"name": ..., "arguments": ...}</tool_call>
+      - JSON blocks: {"tool_call": {"name": ..., "arguments": ...}} or {"name": ..., "args": ...}
+      - XML bash tags: <execute_bash>cmd</execute_bash> -> mapped to execute_command
+    """
+    import json
+
+    if not text or not valid_names:
+        return None
+
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip() or text
+
+    for data in _parse_json_candidates(cleaned):
+        fc = data.get("tool_call") if isinstance(data.get("tool_call"), dict) else data
+        name = fc.get("name") or fc.get("tool") or fc.get("tool_id")
+        args = fc.get("args") if fc.get("args") is not None else fc.get("arguments")
+        if args is None:
+            args = {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {}
+        if isinstance(name, str) and name in valid_names and isinstance(args, dict):
+            return {"name": name, "args": args}
+
+    if "execute_command" in valid_names:
+        bash_match = _EXEC_BASH_TAG_RE.search(cleaned)
+        if bash_match:
+            cmd = bash_match.group(1).strip()
+            if cmd:
+                return {"name": "execute_command", "args": {"command": cmd}}
+
+    return None
+
+
+def _build_json_tools_prompt(tools: list[ToolDefinition], effective_system: str = "") -> str:
+    """Append structured JSON tool-calling instructions to a system prompt."""
+    import json
+
+    if not tools:
+        return effective_system
+    tool_specs = "\n".join(
+        f"- {t.id}: {t.description} (params: {json.dumps(t.input_schema.get('properties', {}))})"
+        for t in tools
+    )
+    example_json = (
+        '{"tool_call": {"name": "execute_command", "arguments": {"command": "ollama list"}}}'
+        if any(t.id == "execute_command" for t in tools) and len(tools) <= 5
+        else '{"tool_call": {"name": "<tool_id>", "arguments": {"target": "<target>"}}}'
+    )
+    return (
+        f"{effective_system}\n\n"
+        "TOOL EXECUTION INSTRUCTIONS:\n"
+        "To execute a tool, reply ONLY with a JSON block in this exact format (never use <execute_bash> XML):\n"
+        f"```json\n{example_json}\n```\n"
+        f"Available tools:\n{tool_specs}\n"
+        "Only after all needed tools have returned real results, write your final answer."
+    ).strip()
+
+
+def list_ollama_models(host: str = "") -> list[dict[str, Any]]:
+    """Query local Ollama server (/api/tags) and return installed model metadata."""
+    import json
+    import urllib.request
+
+    base = (host or os.environ.get("OLLAMA_HOST", "") or "http://localhost:11434").rstrip("/")
+    try:
+        req = urllib.request.Request(f"{base}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models: list[dict[str, Any]] = []
+        for entry in data.get("models") or []:
+            if not isinstance(entry, dict) or not entry.get("name"):
+                continue
+            size_bytes = int(entry.get("size") or 0)
+            models.append({
+                "name": entry["name"],
+                "size": size_bytes,
+                "size_gb": round(size_bytes / (1024 ** 3), 1) if size_bytes else 0.0,
+            })
+        return models
+    except Exception:
+        return []
+
+
+def _pick_default_ollama_model(installed: list[dict[str, Any]]) -> str:
+    """Choose the best installed Ollama model (prefer lighter responsive models first)."""
+    names = [m["name"] for m in installed]
+    if "kali-cyber" in names:
+        return "kali-cyber"
+    # Prefer smaller/faster models (< 12 GB) over huge 27B+ models when auto-selecting
+    compact = [m for m in installed if 0 < m.get("size_gb", 0) < 12.0]
+    if compact:
+        return compact[0]["name"]
+    return names[0]
+
+
 # ── OLLAMA CLIENT (local, no rate limits) ────────────────────────────
 
 class OllamaClient:
-    """Local Ollama LLM client — supports native tool calling + JSON fallback for cyber models."""
+    """Local Ollama LLM client — supports native tool calling + JSON/XML fallback for cyber models."""
 
     def __init__(self, model: str = "kali-cyber", host: str = "http://localhost:11434") -> None:
         self._model = model
         self._host = host.rstrip("/")
         self._supports_native_tools: bool | None = None
-        logger.info("OllamaClient initialized — model=%s host=%s", model, host)
+        try:
+            self._num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "16384") or "16384")
+        except ValueError:
+            self._num_ctx = 16384
+        logger.info("OllamaClient initialized — model=%s host=%s num_ctx=%d", model, host, self._num_ctx)
 
     @staticmethod
     def _extract_json_tool_call(text: str, valid_names: set[str]) -> dict[str, Any] | None:
-        """Extract a JSON tool call emitted in text when model lacks native tool_calls."""
-        import json
-        import re
-
-        if not text:
-            return None
-
-        # Check fenced JSON blocks first, then raw JSON objects containing tool_call/name
-        candidates: list[str] = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-        candidates.extend(re.findall(r"(\{[^{}]*\"(?:tool_call|name)\"[^{}]*(?:\{[^{}]*\}[^{}]*)?\})", text, re.DOTALL))
-
-        for raw in candidates:
-            try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            fc = data.get("tool_call") if isinstance(data.get("tool_call"), dict) else data
-            name = fc.get("name") or fc.get("tool") or fc.get("tool_id")
-            args = fc.get("args") or fc.get("arguments") or {}
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {}
-            if isinstance(name, str) and name in valid_names and isinstance(args, dict):
-                return {"name": name, "args": args}
-        return None
+        """Extract a JSON or XML tool call emitted in text when model lacks native tool_calls."""
+        return extract_tool_call_from_text(text, valid_names)
 
     def _build_ollama_messages(
         self,
@@ -413,18 +582,7 @@ class OllamaClient:
         effective_system = system_prompt or ""
 
         if not use_native_tools and tools:
-            tool_specs = "\n".join(
-                f"- {t.id}: {t.description} (params: {json.dumps(t.input_schema.get('properties', {}))})"
-                for t in tools
-            )
-            effective_system = (
-                f"{effective_system}\n\n"
-                "TOOL EXECUTION INSTRUCTIONS:\n"
-                "To execute a security tool, reply ONLY with a JSON block in this exact format:\n"
-                "```json\n{\"tool_call\": {\"name\": \"<tool_id>\", \"arguments\": {\"target\": \"<target>\"}}}\n```\n"
-                f"Available tools:\n{tool_specs}\n"
-                "Only after all needed tools have returned results, write your final assessment report."
-            ).strip()
+            effective_system = _build_json_tools_prompt(tools, effective_system)
 
         if effective_system:
             ollama_messages.append({"role": "system", "content": effective_system})
@@ -473,6 +631,7 @@ class OllamaClient:
         messages: list[dict[str, Any]],
         tools: list[ToolDefinition],
         system_prompt: str = "",
+        temperature: float = 0.2,
     ) -> AIResponse:
         import asyncio
         import json
@@ -510,11 +669,13 @@ class OllamaClient:
 
         use_native = bool(ollama_tools) and (self._supports_native_tools is not False)
         ollama_messages = self._build_ollama_messages(messages, system_prompt, use_native, tools)
+        ollama_options = {"temperature": temperature, "num_ctx": self._num_ctx}
 
         payload_dict: dict[str, Any] = {
             "model": self._model,
             "messages": ollama_messages,
             "stream": False,
+            "options": ollama_options,
         }
         if use_native and ollama_tools:
             payload_dict["tools"] = ollama_tools
@@ -531,14 +692,23 @@ class OllamaClient:
                     self._supports_native_tools = False
                     fallback_msgs = self._build_ollama_messages(messages, system_prompt, False, tools)
                     result = await asyncio.wait_for(
-                        asyncio.to_thread(_post, {"model": self._model, "messages": fallback_msgs, "stream": False}),
+                        asyncio.to_thread(
+                            _post,
+                            {
+                                "model": self._model,
+                                "messages": fallback_msgs,
+                                "stream": False,
+                                "options": ollama_options,
+                            },
+                        ),
                         timeout=180.0,
                     )
                 else:
                     raise
 
             msg_obj = result.get("message", {}) or {}
-            text = msg_obj.get("content", "") or ""
+            raw_text = msg_obj.get("content", "") or ""
+            text = strip_think_blocks(raw_text)
             raw_tool_calls = msg_obj.get("tool_calls") or []
 
             # 1. Native Ollama tool_calls
@@ -559,9 +729,9 @@ class OllamaClient:
                         provider=f"ollama/{self._model}",
                     )
 
-            # 2. Fallback JSON tool-call extraction (for cyber fine-tuned models without native tools)
+            # 2. Fallback JSON / XML (<tool_call>, <execute_bash>) extraction
             if valid_names:
-                parsed_fc = self._extract_json_tool_call(text, valid_names)
+                parsed_fc = self._extract_json_tool_call(raw_text, valid_names)
                 if parsed_fc:
                     return AIResponse(
                         text="",
@@ -587,6 +757,19 @@ class OllamaClient:
                     provider="ollama",
                 )
             if "not found" in err.lower() and "404" in err:
+                installed = list_ollama_models(self._host)
+                if installed:
+                    model_lines = "\n".join(
+                        f"- `{m['name']}` ({m['size_gb']} GB) → run `/ollama {m['name']}`"
+                        for m in installed
+                    )
+                    return AIResponse(
+                        text=(
+                            f"❌ **Ollama model `{self._model}` is not installed.**\n\n"
+                            f"**Installed local models on this machine:**\n{model_lines}"
+                        ),
+                        provider="ollama",
+                    )
                 return AIResponse(
                     text=(
                         f"❌ **Ollama model `{self._model}` is not installed yet.**\n\n"
@@ -623,33 +806,55 @@ class OpenAIClient:
         messages: list[dict[str, Any]],
         tools: list[ToolDefinition],
         system_prompt: str = "",
+        temperature: float = 0.2,
     ) -> AIResponse:
         import asyncio
+        import json
         try:
             from openai import AsyncOpenAI
         except ImportError:
             return AIResponse(text="OpenAI package not installed. Run: pip install openai", provider="openai")
 
         client = AsyncOpenAI(api_key=self._api_key)
-        oai_messages = []
-        if system_prompt:
-            oai_messages.append({"role": "system", "content": system_prompt})
+        effective_system = _build_json_tools_prompt(tools, system_prompt or "") if tools else (system_prompt or "")
+        oai_messages: list[dict[str, str]] = []
+        if effective_system:
+            oai_messages.append({"role": "system", "content": effective_system})
         for msg in messages:
             role = msg["role"]
             content = msg.get("content", "")
             if role == "user":
-                oai_messages.append({"role": "user", "content": content})
+                oai_messages.append({"role": "user", "content": str(content)})
             elif role in ("model", "assistant"):
-                oai_messages.append({"role": "assistant", "content": content})
+                oai_messages.append({"role": "assistant", "content": str(content)})
+            elif role == "model_function_call":
+                oai_messages.append({
+                    "role": "assistant",
+                    "content": json.dumps({"tool_call": {"name": msg.get("name", ""), "arguments": msg.get("args", {})}}),
+                })
             elif role == "function_result":
-                oai_messages.append({"role": "user", "content": f"Tool result: {content}"})
+                serialized = json.dumps(content, default=str)[:4000]
+                oai_messages.append({
+                    "role": "user",
+                    "content": f"Tool result for `{msg.get('name', 'tool')}`:\n```json\n{serialized}\n```",
+                })
 
         try:
             resp = await asyncio.wait_for(
-                client.chat.completions.create(model=self._model, messages=oai_messages, temperature=0.2),
+                client.chat.completions.create(model=self._model, messages=oai_messages, temperature=temperature),
                 timeout=30.0,
             )
             text = resp.choices[0].message.content or ""
+            valid_names = {t.id for t in tools}
+            if valid_names:
+                parsed_fc = extract_tool_call_from_text(text, valid_names)
+                if parsed_fc:
+                    return AIResponse(
+                        text="",
+                        function_call=parsed_fc,
+                        finish_reason="function_call",
+                        provider=f"openai/{self._model}",
+                    )
             return AIResponse(text=text, provider=f"openai/{self._model}")
         except Exception as e:
             return AIResponse(text=f"OpenAI error: {str(e)[:200]}", provider="openai")
@@ -680,34 +885,60 @@ class AnthropicClient:
         messages: list[dict[str, Any]],
         tools: list[ToolDefinition],
         system_prompt: str = "",
+        temperature: float = 0.2,
     ) -> AIResponse:
         import asyncio
+        import json
         try:
             import anthropic
         except ImportError:
             return AIResponse(text="Anthropic package not installed. Run: pip install anthropic", provider="anthropic")
 
         client = anthropic.AsyncAnthropic(api_key=self._api_key)
-        ant_messages = []
+        base_system = system_prompt or "You are Kali AI, an expert cybersecurity assistant."
+        effective_system = _build_json_tools_prompt(tools, base_system) if tools else base_system
+        ant_messages: list[dict[str, str]] = []
         for msg in messages:
             role = msg["role"]
             content = msg.get("content", "")
             if role == "user":
-                ant_messages.append({"role": "user", "content": content})
+                ant_messages.append({"role": "user", "content": str(content)})
             elif role in ("model", "assistant"):
-                ant_messages.append({"role": "assistant", "content": content})
+                ant_messages.append({"role": "assistant", "content": str(content)})
+            elif role == "model_function_call":
+                ant_messages.append({
+                    "role": "assistant",
+                    "content": json.dumps({"tool_call": {"name": msg.get("name", ""), "arguments": msg.get("args", {})}}),
+                })
+            elif role == "function_result":
+                serialized = json.dumps(content, default=str)[:4000]
+                ant_messages.append({
+                    "role": "user",
+                    "content": f"Tool result for `{msg.get('name', 'tool')}`:\n```json\n{serialized}\n```",
+                })
 
         try:
             resp = await asyncio.wait_for(
                 client.messages.create(
                     model=self._model,
                     max_tokens=4096,
-                    system=system_prompt or "You are Kali AI, an expert cybersecurity assistant.",
+                    temperature=temperature,
+                    system=effective_system,
                     messages=ant_messages,
                 ),
                 timeout=30.0,
             )
             text = resp.content[0].text if resp.content else ""
+            valid_names = {t.id for t in tools}
+            if valid_names:
+                parsed_fc = extract_tool_call_from_text(text, valid_names)
+                if parsed_fc:
+                    return AIResponse(
+                        text="",
+                        function_call=parsed_fc,
+                        finish_reason="function_call",
+                        provider=f"anthropic/{self._model}",
+                    )
             return AIResponse(text=text, provider=f"anthropic/{self._model}")
         except Exception as e:
             return AIResponse(text=f"Anthropic error: {str(e)[:200]}", provider="anthropic")
@@ -840,16 +1071,16 @@ def create_ai_client(
     p = (
         provider
         or os.environ.get("ACTIVE_PROVIDER", "")
-        or settings.__dict__.get("ACTIVE_PROVIDER", "")
+        or settings.ACTIVE_PROVIDER
     ).lower()
 
     # Auto-detect if not set
     if not p:
         if settings.GEMINI_API_KEY and settings.GEMINI_API_KEY not in ("", "your_key_here"):
             p = "gemini"
-        elif os.environ.get("OPENAI_API_KEY", ""):
+        elif settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY", ""):
             p = "openai"
-        elif os.environ.get("ANTHROPIC_API_KEY", ""):
+        elif settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY", ""):
             p = "anthropic"
         elif os.environ.get("OLLAMA_HOST", "") or _ollama_running():
             p = "ollama"
@@ -863,19 +1094,31 @@ def create_ai_client(
         if not key or key in ("", "your_key_here"):
             logger.warning("GEMINI_API_KEY not set — falling back to DemoClient.")
             return DemoClient()
-        m = model or settings.GEMINI_MODEL or "gemini-2.5-flash"
+        m = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
         return GeminiClient(api_key=key, model=m)
     elif p == "ollama":
-        m = model or settings.OLLAMA_MODEL or os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
         host = settings.OLLAMA_HOST or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        m = model or settings.OLLAMA_MODEL or os.environ.get("OLLAMA_MODEL", "") or "kali-cyber"
+        # If configured with the unpulled placeholder 'kali-cyber', auto-select an installed local model when Ollama is up
+        if not model and m == "kali-cyber":
+            installed = list_ollama_models(host)
+            if installed and not any(entry["name"] == "kali-cyber" for entry in installed):
+                m = _pick_default_ollama_model(installed)
+                logger.info("Auto-selected installed Ollama model: %s", m)
         return OllamaClient(model=m, host=host)
     elif p == "openai":
-        key = api_key or os.environ.get("OPENAI_API_KEY", "")
-        m = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+        key = api_key or settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY", "")
+        if not key:
+            logger.warning("OPENAI_API_KEY not set — falling back to DemoClient.")
+            return DemoClient()
+        m = model or settings.OPENAI_MODEL or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
         return OpenAIClient(api_key=key, model=m)
     elif p == "anthropic":
-        key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-        m = model or os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022")
+        key = api_key or settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY", "")
+        if not key:
+            logger.warning("ANTHROPIC_API_KEY not set — falling back to DemoClient.")
+            return DemoClient()
+        m = model or settings.ANTHROPIC_MODEL or os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022")
         return AnthropicClient(api_key=key, model=m)
     else:
         return DemoClient()

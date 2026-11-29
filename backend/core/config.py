@@ -21,7 +21,7 @@ class Settings(BaseSettings):
 
     # ── Gemini ───────────────────────────────────────────────────────
     GEMINI_API_KEY: str = Field(default="", description="Gemini API key.")
-    GEMINI_MODEL: str = Field(default="gemini-2.5-flash", description="Gemini model.")
+    GEMINI_MODEL: str = Field(default="gemini-2.0-flash", description="Gemini model.")
 
     # ── OpenAI ───────────────────────────────────────────────────────
     OPENAI_API_KEY: str = Field(default="", description="OpenAI API key.")
@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     @property
     def demo_mode(self) -> bool:
         """True when no usable provider is configured."""
+        if self.ACTIVE_PROVIDER.lower() == "demo":
+            return True
         has_gemini = bool(self.GEMINI_API_KEY and self.GEMINI_API_KEY not in ("", "your_key_here"))
         has_openai = bool(self.OPENAI_API_KEY)
         has_anthropic = bool(self.ANTHROPIC_API_KEY)

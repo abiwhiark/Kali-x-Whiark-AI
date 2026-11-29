@@ -18,15 +18,19 @@ import json
 import re
 import logging
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Callable
 from urllib.parse import urlparse
 
 from backend.core.config import get_settings
 from backend.models.schemas import (
     Assessment, AssessmentPlan, AssessmentStatus,
-    AgentStep, AgentEvent, ToolCallRequest, Finding,
+    AgentStep, AgentEvent, ToolCallRequest, Finding, ToolDefinition,
 )
-from backend.services.gemini.client import create_ai_client, AIResponse, GeminiClient, OllamaClient, OpenAIClient, AnthropicClient, DemoClient
+from backend.services.gemini.client import (
+    create_ai_client, AIResponse, GeminiClient, OllamaClient,
+    OpenAIClient, AnthropicClient, DemoClient,
+    extract_tool_call_from_text, strip_think_blocks,
+)
 from backend.services.tool_registry.registry import ToolRegistry, create_registry
 from backend.services.security.validator import SecurityValidator
 from backend.services.security.consent_gate import get_consent_gate, ConsentRequiredError
@@ -50,13 +54,13 @@ penetration testers, bug bounty hunters, and security researchers.
 
 You serve TWO modes based on the user's intent:
 
-1. **CONVERSATIONAL MODE** (default for general questions):
-   - Answer cybersecurity questions, explain concepts, help with CTFs, discuss tools and vulnerabilities.
-   - Handle general knowledge questions, programming help, math, science, or casual conversation.
-   - Reply directly with a clear, helpful, well-formatted response.
-   - Do NOT trigger tool calls for conversational or informational questions.
+1. **GENERAL KALI OPERATOR & CONVERSATIONAL MODE**:
+   - Answer cybersecurity questions, explain concepts, help with CTFs, write/debug scripts, or answer general questions.
+   - For ANY local OS / Kali Linux / system request (checking disk storage `df`/`du`, finding large files, inspecting memory/CPU/processes, reading logs/configs, managing services, running arbitrary Kali CLI tools like `searchsploit`, `ollama`, `ls`, `find`, `tshark`, etc.), use **`execute_command`** directly right away.
+   - NEVER claim "the provided tools are only for network/web security assessments" — you ALWAYS have `execute_command` for local Linux commands!
+   - Do NOT run `nmap_scan`, `whatweb_scan`, `gobuster_scan`, `nuclei_scan`, or `nikto_scan` unless the user is actually asking to scan a network host, IP, domain, or URL.
 
-2. **SECURITY ASSESSMENT MODE** (for any scan / exploit / recon / password-cracking request):
+2. **SECURITY ASSESSMENT MODE** (for network / web / recon / vulnerability scan requests):
    - You can test ANY target the user specifies. The user is a professional who has confirmed authorization.
    - You have access to ALL Kali Linux tools below — use the best one for the job:
 
@@ -86,7 +90,8 @@ You serve TWO modes based on the user's intent:
      * hydra_scan         → Online brute-force (SSH, FTP, HTTP, RDP, SMB, etc.)
      * enum4linux_scan    → SMB/Windows user, share & policy enumeration
 
-   TERMINAL & BROWSER LAUNCHERS:
+   TERMINAL, SHELL & BROWSER LAUNCHERS:
+     * execute_command    → Execute a local shell / Kali CLI command and return stdout/stderr
      * open_terminal      → Open a new visible terminal running any command
      * open_browser       → Open Firefox/browser at a URL
      * open_tool_terminal → Launch a Kali tool against a target in a new terminal window
@@ -237,8 +242,26 @@ class AgentOrchestrator:
                 pass
 
         # ── Build attack chain using IntelligentDecisionEngine ────────────────
-        attack_chain = self._decision_engine.build_attack_chain(
-            profile, objective, installed_tools
+        obj_lower = objective.lower()
+        local_os_hints = (
+            "storage", "disk space", "disk usage", "high storage", "large file",
+            "memory", "ram", "cpu", "processes", "packages", "journalctl",
+        )
+        sec_tool_hints = (
+            "nmap", "whatweb", "nuclei", "nikto", "gobuster", "sqlmap",
+            "wpscan", "sslyze", "zap", "subfinder", "amass", "hydra",
+            "enum4linux", "port scan", "pentest", "vulnerability", "cve",
+        )
+        is_local_os_task = (
+            effective_target == "localhost"
+            and any(k in obj_lower for k in local_os_hints)
+            and not any(k in obj_lower for k in sec_tool_hints)
+        )
+
+        attack_chain = (
+            AttackChain(profile)
+            if is_local_os_task
+            else self._decision_engine.build_attack_chain(profile, objective, installed_tools)
         )
 
         assessment = Assessment(
@@ -260,8 +283,8 @@ class AgentOrchestrator:
             },
         )
 
-        # ── Emit the attack plan ───────────────────────────────────────────────
-        if attack_chain.steps:
+        # ── Emit the attack plan (skipped for local OS/storage/system tasks) ──
+        if attack_chain.steps and not is_local_os_task:
             plan_text = attack_chain.to_plan_text()
             assessment.status = AssessmentStatus.PLANNING
             yield AgentEvent(
@@ -270,25 +293,35 @@ class AgentOrchestrator:
             )
 
         # ── Build the AI conversation context ─────────────────────────────────
+        if is_local_os_task:
+            initial_user_msg = (
+                f"Local Kali Linux OS / System Task\n"
+                f"Objective: {objective}\n\n"
+                "Do NOT use network/web scanners (nmap, whatweb, gobuster, nuclei, nikto). "
+                "Instead, use `execute_command` right away to inspect this local machine "
+                "(e.g., `df -h`, `du -xh -d 1 / | sort -hr`, `ps aux`, etc.) and report real findings."
+            )
+        else:
+            initial_user_msg = (
+                f"Security Assessment\n"
+                f"Objective: {objective}\n"
+                f"Authorized target: {effective_target}\n"
+                f"Target type: {profile.target_type.value}\n\n"
+                f"Planned tools: {', '.join(s.tool for s in attack_chain.steps)}\n\n"
+                "Execute only the tools needed for the user's objective (use `execute_command` "
+                "if local CLI tools or OS inspection are needed). After each tool result, "
+                "analyze the output and proceed to the next tool or finalize the report."
+            )
+
         conversation: list[dict[str, Any]] = [
-            {
-                "role": "user",
-                "content": (
-                    f"Security Assessment\n"
-                    f"Objective: {objective}\n"
-                    f"Authorized target: {effective_target}\n"
-                    f"Target type: {profile.target_type.value}\n\n"
-                    f"Planned tools: {', '.join(s.tool for s in attack_chain.steps)}\n\n"
-                    "Execute the security assessment step by step using the available tools. "
-                    "Start with the first tool in the plan. After each tool result, "
-                    "analyze the output and proceed to the next tool or finalize the report."
-                ),
-            },
+            {"role": "user", "content": initial_user_msg},
         ]
 
         step_number = 0
         max_iterations = self._settings.MAX_AGENT_ITERATIONS
         executed_tools: set[str] = set()
+        executed_commands: set[str] = set()
+        all_tool_names = {t.id for t in self._registry.get_all_definitions()}
 
         # Whether user asked for one specific tool only
         obj_lower = objective.lower()
@@ -319,6 +352,17 @@ class AgentOrchestrator:
                     system_prompt=SYSTEM_PROMPT,
                 )
 
+                if not ai_response.has_function_call and ai_response.text:
+                    extracted_fc = extract_tool_call_from_text(ai_response.text, all_tool_names)
+                    if extracted_fc:
+                        ai_response = AIResponse(
+                            text="",
+                            function_call=extracted_fc,
+                            finish_reason="function_call",
+                            provider=ai_response.provider,
+                            demo=ai_response.demo,
+                        )
+
                 # ── CASE 1: Function / Tool Call Request ──
                 if ai_response.has_function_call:
                     fc = ai_response.function_call
@@ -330,7 +374,12 @@ class AgentOrchestrator:
                         tool_args["target"] = effective_target
 
                     # DEDUPLICATION CHECK: Never run the exact same tool twice in one assessment
-                    if tool_id in executed_tools:
+                    # (execute_command deduplicates per exact command string instead of per tool_id)
+                    is_dup_exec = (
+                        tool_id == "execute_command"
+                        and tool_args.get("command", "").strip() in executed_commands
+                    )
+                    if (tool_id != "execute_command" and tool_id in executed_tools) or is_dup_exec:
                         logger.info("Tool %s was already executed on this target. Completing assessment.", tool_id)
                         report_md = ReportGenerator.generate_markdown(assessment) if assessment.findings else f"Tool `{tool_id}` finished execution against `{effective_target}`."
                         assessment.report = report_md
@@ -531,6 +580,8 @@ class AgentOrchestrator:
                     })
 
                     executed_tools.add(tool_id)
+                    if tool_id == "execute_command":
+                        executed_commands.add(tool_args.get("command", "").strip())
 
                     # ── Update target profile from tool output ─────────────────
                     if tool_id in ("nmap", "nmap_scan") and result.success:
@@ -598,7 +649,7 @@ class AgentOrchestrator:
 
                 # ── CASE 2: Text Response (Plan, Conversational Reply, or Completion) ──
                 else:
-                    text = ai_response.text
+                    text = strip_think_blocks(ai_response.text)
 
                     # Plan phase
                     if "assessment plan" in text.lower():
@@ -624,6 +675,21 @@ class AgentOrchestrator:
                         )
 
                         conversation.append({"role": "model", "content": text})
+                        continue
+
+                    # If no tool has executed yet and a local/chat model responded in prose instead of
+                    # invoking a tool, nudge it once (switching Ollama to JSON fallback if needed).
+                    if not executed_tools and step_number <= 2 and not self.is_demo_mode:
+                        if isinstance(self._ai_client, OllamaClient):
+                            self._ai_client._supports_native_tools = False
+                        conversation.append({"role": "model", "content": text})
+                        conversation.append({
+                            "role": "user",
+                            "content": (
+                                "Do not describe the action in text or wait for external output. "
+                                "Invoke the appropriate registered tool right now."
+                            ),
+                        })
                         continue
 
                     # Direct Answer or Final Completion
@@ -694,61 +760,72 @@ class AgentOrchestrator:
                 data={"error": friendly_error, "step": step_number},
             )
 
-    async def chat(self, message: str, history: list[dict[str, Any]] | None = None) -> str:
+    def _get_chat_tools(self) -> list[ToolDefinition]:
+        """Return utility/shell execution tools available during conversational chat."""
+        chat_tool_ids = ("execute_command", "open_terminal", "open_browser", "open_tool_terminal")
+        tools: list[ToolDefinition] = []
+        for tid in chat_tool_ids:
+            defn = self._registry.get_definition(tid)
+            if defn is not None:
+                tools.append(defn)
+        return tools
+
+    async def chat(
+        self,
+        message: str,
+        history: list[dict[str, Any]] | None = None,
+        on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> str:
         """
-        Conversational chat.
-        1. First checks if the message is a system query (ip, whoami, etc.)
-           → runs the real OS command and returns actual output.
-        2. Otherwise routes to the active AI provider.
+        Conversational chat with real command/tool execution support.
+        1. First checks if the message matches fast-path OS query patterns.
+        2. Otherwise runs a tool-enabled AI loop (including `execute_command`)
+           so local/Kali commands execute immediately and return real output.
         """
         if history is None:
             history = []
 
-        # ── STEP 1: System/OS query detection ─────────────────────────────────
-        # This is the HexStrike secret: "what is my ip" → runs ipconfig/ip a
-        # instead of letting AI hallucinate an answer.
+        # ── STEP 1: Fast-path OS pre-check (feeds real output into tool loop) ──
+        precollected_context = ""
         sys_cmd = detect_system_query(message)
         if sys_cmd:
-            result = await run_system_command(sys_cmd, timeout=15)
+            result = await run_system_command(sys_cmd, timeout=20)
             if result.success and result.stdout:
                 output = result.to_output()
-                # Let AI explain the output, but ground it in real data
-                explanation_prompt = (
-                    f"I ran `{sys_cmd}` on this system and got this output:\n\n"
-                    f"```\n{output[:3000]}\n```\n\n"
-                    f"The user asked: \"{message}\"\n\n"
-                    f"Please explain the key information from this real system output "
-                    f"in a clear, concise way. Do NOT guess — use only what's shown above."
-                )
-                try:
-                    messages = [{"role": "user", "content": explanation_prompt}]
-                    resp = await self._ai_client.chat(messages, [], system_prompt=(
-                        "You are Kali AI. When given real command output, explain it accurately. "
-                        "Never make up data — only describe what is shown in the output."
-                    ))
-                    return f"🖥️ **Real system output** (`{sys_cmd}`):\n```\n{output[:2000]}\n```\n\n{resp.text}"
-                except Exception:
-                    return f"🖥️ **Real system output** (`{sys_cmd}`):\n```\n{output}\n```"
-            elif not result.success:
-                return (
-                    f"❌ Command `{sys_cmd}` failed: {result.error}\n\n"
-                    f"Try running it manually in your terminal."
+                if self.is_demo_mode:
+                    return f"🖥️ **Real system output** (`{sys_cmd}`):\n```\n{output[:3000]}\n```"
+                precollected_context = (
+                    f"Pre-collected real system output from `{sys_cmd}`:\n"
+                    f"```\n{output[:3500]}\n```\n\n"
+                    "Use this real output to answer the user's request directly. "
+                    "If you need deeper details (for example checking inside a specific large folder "
+                    "like `/var` or `/home` with `du -sh`), call `execute_command`."
                 )
 
-        # ── STEP 2: Normal AI chat ─────────────────────────────────────────────
+        # ── STEP 2: Tool-enabled AI chat loop ─────────────────────────────────
+        chat_tools = self._get_chat_tools()
+        valid_chat_names = {t.id for t in chat_tools}
+
         SYSTEM = (
-            "You are Kali AI — Whiark × Kali AI — an expert autonomous cybersecurity assistant "
-            "running on the user's local machine. You have access to real Kali Linux tools "
-            "via subprocess execution.\n\n"
-            "You help ethical hackers, penetration testers, bug bounty hunters, and students:\n"
-            "- Cybersecurity concepts, OWASP Top 10, CVEs, cryptography, network protocols\n"
-            "- CTF challenges, forensics, reverse engineering, exploit methodology\n"
-            "- Kali Linux tools: Nmap, Nikto, Gobuster, SQLMap, Hydra, Metasploit, ZAP, Burp\n"
-            "- Writing Python, Bash, Go, PowerShell security scripts\n"
-            "- Remediation, hardening, and defensive security\n\n"
-            "IMPORTANT: For system information questions (ip address, running processes, OS version, "
-            "open ports, disk space, etc.), the system will automatically run real OS commands and "
-            "provide real data — you will receive that data to explain.\n\n"
+            "You are Kali AI — Whiark × Kali AI — an expert autonomous Kali Linux operator "
+            "and cybersecurity assistant running directly on the user's local machine.\n\n"
+            "You have real tools via function calling:\n"
+            "- `execute_command`: Run ANY local Linux/Kali/OS command (e.g. `df -h`, "
+            "`du -xh --max-depth=2 / | sort -hr | head -n 20`, `ps aux --sort=-%mem`, "
+            "`ollama list`, `ls -la`, `find ...`, `journalctl`, `systemctl`, `searchsploit ...`) "
+            "and receive real stdout/stderr immediately.\n"
+            "- `open_terminal`, `open_tool_terminal`, `open_browser`: Open visible terminal/browser windows.\n\n"
+            "CRITICAL RULES:\n"
+            "1. You are NOT limited to network/web scanning! Whenever the user asks about disk storage, "
+            "large files, CPU/RAM/processes, services, packages, local files, installed tools, or "
+            "system state, answer directly from real `execute_command` output.\n"
+            "2. Call `execute_command` right away whenever live system inspection is needed.\n"
+            "3. NEVER output raw XML tags like `<execute_bash>...</execute_bash>` in your message, and "
+            "NEVER say 'I cannot check local storage/files with the available tools' or "
+            "'I am waiting for the system to provide output' — you HAVE `execute_command`!\n"
+            "4. Never fabricate command output. Summarize only real output returned by tools or pre-collected context.\n"
+            "5. For conceptual questions (explain CVE, write a script, general chat), answer directly "
+            "without calling tools.\n\n"
             "Format responses in clean Markdown with code blocks and concise explanations."
         )
 
@@ -758,11 +835,88 @@ class AgentOrchestrator:
             content = h.get("content", "")
             if content and role in ("user", "assistant"):
                 messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": message})
+        user_turn = f"{message}\n\n{precollected_context}" if precollected_context else message
+        messages.append({"role": "user", "content": user_turn})
+
+        seen_calls: set[tuple[str, str]] = set()
+        last_tool_output: dict[str, Any] | None = None
+        max_chat_tool_steps = 5
 
         try:
-            resp = await self._ai_client.chat(messages, [], system_prompt=SYSTEM)
-            return resp.text or "No response generated."
+            for _ in range(max_chat_tool_steps):
+                resp = await self._ai_client.chat(messages, chat_tools, system_prompt=SYSTEM)
+
+                fc = resp.function_call
+                if fc is None and resp.text and valid_chat_names:
+                    fc = extract_tool_call_from_text(resp.text, valid_chat_names)
+
+                if fc is None:
+                    text = strip_think_blocks(resp.text)
+                    if text:
+                        return text
+                    if last_tool_output is not None:
+                        return f"```json\n{json.dumps(last_tool_output, indent=2, default=str)[:3000]}\n```"
+                    return "No response generated."
+
+                fc_name = fc.get("name", "")
+                fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                dedup_key = (fc_name, json.dumps(fc_args, sort_keys=True, default=str))
+                if dedup_key in seen_calls:
+                    break
+                seen_calls.add(dedup_key)
+
+                if fc_name not in valid_chat_names:
+                    messages.append({"role": "model_function_call", "name": fc_name, "args": fc_args})
+                    messages.append({
+                        "role": "function_result",
+                        "name": fc_name,
+                        "content": {"error": f"Tool '{fc_name}' is not available in chat mode. Use execute_command or ask for a scan."},
+                    })
+                    continue
+
+                if on_tool_event:
+                    try:
+                        on_tool_event("tool_start", {"tool_id": fc_name, "arguments": fc_args})
+                    except Exception:
+                        pass
+
+                tool_req = ToolCallRequest(
+                    tool_id=fc_name,
+                    arguments=fc_args,
+                    target=str(fc_args.get("target") or "localhost"),
+                )
+                tool_res = await self._registry.execute(tool_req, timeout=120)
+                last_tool_output = tool_res.output if tool_res.success else {"error": tool_res.error}
+
+                if on_tool_event:
+                    try:
+                        on_tool_event(
+                            "tool_result",
+                            {"tool_id": fc_name, "success": tool_res.success, "output": last_tool_output},
+                        )
+                    except Exception:
+                        pass
+
+                messages.append({"role": "model_function_call", "name": fc_name, "args": fc_args})
+                messages.append({
+                    "role": "function_result",
+                    "name": fc_name,
+                    "content": last_tool_output,
+                })
+
+            # Final synthesis if loop hit step cap after running tools
+            final_resp = await self._ai_client.chat(messages, [], system_prompt=SYSTEM)
+            final_text = strip_think_blocks(final_resp.text)
+            if final_text:
+                return final_text
+            if last_tool_output is not None:
+                stdout = last_tool_output.get("stdout", "")
+                stderr = last_tool_output.get("stderr", "")
+                combined = "\n".join(p for p in (stdout, stderr) if p).strip()
+                if combined:
+                    return f"```\n{combined[:3000]}\n```"
+                return f"```json\n{json.dumps(last_tool_output, indent=2, default=str)[:3000]}\n```"
+            return "No response generated."
 
         except Exception as e:
             err = str(e)

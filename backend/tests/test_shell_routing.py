@@ -230,6 +230,34 @@ def test_reset_config_clears_gemini_and_allows_ollama_selection(tmp_path, monkey
     assert "GEMINI_API_KEY" not in os.environ
 
 
+def test_list_gemini_models_filters_and_sorts(monkeypatch):
+    import urllib.request
+    from backend.services.gemini.client import list_gemini_models
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps({
+                "models": [
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.1-pro-preview", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3-flash-preview", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/imagen-3.0-generate-002", "supportedGenerationMethods": ["predict"]},
+                ]
+            }).encode("utf-8")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=3.0: FakeResp())
+    models = list_gemini_models("AQ.DummyTestKey")
+    assert models[0] == "gemini-3-flash-preview"
+    assert "gemini-3.1-pro-preview" in models
+    assert "text-embedding-004" not in models
+    assert "imagen-3.0-generate-002" not in models
+
+
 def test_cli_scan_request_and_execute_command_registry():
     import cli
     from backend.services.system_executor import detect_system_query

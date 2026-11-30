@@ -280,17 +280,25 @@ def run_setup_wizard(force: bool = False, **kwargs) -> dict[str, str]:
         key = _read_secret("Gemini API Key: ", existing_key)
 
         if key:
-            if not key.startswith("AIza"):
-                print(f"\n  {_c('YELLOW', '⚠ Note: Google AI Studio keys normally start with \"AIza...\".')}")
-                print(f"  {_c('DIM', '  If this key gives 404 errors, run /ollama or provider to use another model.')}")
+            live_models: list[str] = []
+            try:
+                from backend.services.gemini.client import list_gemini_models
+                live_models = list_gemini_models(key)
+            except Exception:
+                live_models = []
+
+            if live_models:
+                opts = [(m, "(Available on your API key)" if i == 0 else "") for i, m in enumerate(live_models[:6])]
+            else:
+                opts = [
+                    ("gemini-3-flash-preview", "(Recommended — Gemini 3 Flash)"),
+                    ("gemini-3.1-pro-preview", "(Gemini 3.1 Pro — complex reasoning)"),
+                    ("gemini-2.5-flash", "(Gemini 2.5 Flash if enabled on your key)"),
+                    ("gemini-2.0-flash", "(Legacy 2.0 Flash)"),
+                ]
             model = _choose_from_list(
                 "Choose Gemini Model:",
-                [
-                    ("gemini-2.0-flash", "(Recommended — fast & widely available)"),
-                    ("gemini-2.0-flash-lite", "(Lightweight high-quota)"),
-                    ("gemini-2.5-flash", "(Newest Flash if enabled on your key)"),
-                    ("gemini-1.5-flash-latest", "(Legacy 1.5 Flash)"),
-                ],
+                opts,
                 default_idx=1,
             )
             env["ACTIVE_PROVIDER"] = "gemini"
@@ -301,7 +309,7 @@ def run_setup_wizard(force: bool = False, **kwargs) -> dict[str, str]:
         else:
             env["ACTIVE_PROVIDER"] = "demo"
             env["GEMINI_API_KEY"] = ""
-            env["GEMINI_MODEL"] = "gemini-2.0-flash"
+            env["GEMINI_MODEL"] = "gemini-3-flash-preview"
             print(f"\n  {_c('YELLOW', '⚠ No key entered — running in Demo Mode.')}")
             print(f"  {_c('DIM', 'Configure Ollama, Gemini, OpenAI, or Claude anytime with: provider')}")
 

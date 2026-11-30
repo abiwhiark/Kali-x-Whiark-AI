@@ -63,17 +63,61 @@ class AIResponse:
 # ── GEMINI CLIENT ─────────────────────────────────────────────────────
 
 # Working Gemini models (in preference order, newest/best first)
-# gemini-2.0-flash is widely available on free tier; 2.5-* may 404 on some regions/keys
 GEMINI_MODELS_FALLBACK = [
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash-latest",
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-002",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
 ]
+
+
+def list_gemini_models(api_key: str = "") -> list[str]:
+    """Query Gemini v1beta /models for live generateContent models available to this API key."""
+    import json
+    import urllib.request
+
+    key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    if not key or key == "your_key_here":
+        return []
+    try:
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": key},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        skip_terms = (
+            "embedding", "imagen", "veo", "tts", "aqa", "robotics",
+            "native-audio", "computer-use", "deep-research", "customtools",
+        )
+        candidates: list[str] = []
+        for entry in data.get("models") or []:
+            if not isinstance(entry, dict):
+                continue
+            methods = entry.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(entry.get("name", "")).removeprefix("models/").strip()
+            if not name or not name.startswith("gemini-"):
+                continue
+            lower_name = name.lower()
+            if any(term in lower_name for term in skip_terms):
+                continue
+            candidates.append(name)
+
+        def _sort_key(m: str) -> tuple[int, int, str]:
+            ml = m.lower()
+            ver = 0 if "gemini-3" in ml else (1 if "gemini-2.5" in ml else (2 if "gemini-2.0" in ml else 3))
+            tier = 0 if "flash" in ml and "lite" not in ml else (1 if "flash" in ml else (2 if "pro" in ml else 3))
+            return (ver, tier, ml)
+
+        return sorted(dict.fromkeys(candidates), key=_sort_key)
+    except Exception:
+        return []
 
 
 class GeminiClient:
@@ -82,7 +126,8 @@ class GeminiClient:
     def __init__(self, api_key: str = "", model: str = "") -> None:
         settings = get_settings()
         self._api_key = api_key or settings.GEMINI_API_KEY
-        self._model_name = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
+        self._model_name = model or settings.GEMINI_MODEL or "gemini-3-flash-preview"
+        self._discovered_models: list[str] | None = None
         self._genai = None
         self._client = None
 
@@ -283,7 +328,15 @@ class GeminiClient:
         sdk_response = None
         rest_response = None
         last_error = ""
-        for attempt_model in candidate_models:
+        tried: set[str] = set()
+        queue = list(candidate_models)
+        discovered_added = False
+
+        while queue:
+            attempt_model = queue.pop(0)
+            if attempt_model in tried:
+                continue
+            tried.add(attempt_model)
             try:
                 if self._client is not None:
                     sdk_response = await asyncio.wait_for(
@@ -310,6 +363,15 @@ class GeminiClient:
                 last_error = err
                 if "404" in err or "no longer available" in err or "NOT_FOUND" in err:
                     logger.warning("Model %s not found (404), trying next model...", attempt_model)
+                    if not discovered_added:
+                        discovered_added = True
+                        if self._discovered_models is None:
+                            self._discovered_models = await asyncio.to_thread(
+                                list_gemini_models, self._api_key
+                            )
+                        for m in self._discovered_models:
+                            if m not in tried and m not in queue:
+                                queue.insert(0, m)
                     continue
                 elif "RESOURCE_EXHAUSTED" in err or "429" in err:
                     logger.warning("Rate limit on %s (429), trying next fallback model...", attempt_model)
@@ -324,21 +386,16 @@ class GeminiClient:
             logger.warning("All Gemini models failed (%s).", last_error[:150])
             installed_ollama = list_ollama_models()
             ollama_hint = (
-                f"\n\nDetected local Ollama models: {', '.join(m['name'] for m in installed_ollama[:5])}\n"
+                f"\n\nDetected Ollama models: {', '.join(m['name'] for m in installed_ollama[:5])}\n"
                 f"Run `/ollama {installed_ollama[0]['name']}` to switch immediately!"
                 if installed_ollama
                 else "\nType `/ollama` or `provider` to switch to Local Ollama, OpenAI, or Claude."
             )
-            key_hint = (
-                "\n- Note: Google AI Studio API keys start with `AIza...` (Vertex/GCP keys return 404 on Gemini REST)."
-                if self._api_key and not self._api_key.startswith("AIza")
-                else ""
-            )
             return AIResponse(
                 text=(
                     "⚠️ **All Gemini models failed or returned 404 / rate limit.**\n\n"
-                    f"Last error: `{last_error[:200]}`"
-                    f"{key_hint}{ollama_hint}"
+                    f"Last error: `{last_error[:240]}`"
+                    f"{ollama_hint}"
                 ),
                 provider="gemini",
             )
@@ -1094,7 +1151,7 @@ def create_ai_client(
         if not key or key in ("", "your_key_here"):
             logger.warning("GEMINI_API_KEY not set — falling back to DemoClient.")
             return DemoClient()
-        m = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
+        m = model or settings.GEMINI_MODEL or "gemini-3-flash-preview"
         return GeminiClient(api_key=key, model=m)
     elif p == "ollama":
         host = settings.OLLAMA_HOST or os.environ.get("OLLAMA_HOST", "http://localhost:11434")

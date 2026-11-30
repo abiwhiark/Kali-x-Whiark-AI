@@ -1872,6 +1872,182 @@ def create_registry() -> ToolRegistry:
         _executor_execute_command,
     )
 
+    # ── 23. OSINT Scan (username / email / domain / phone / person) ───────────
+    async def _executor_osint_scan(args: dict[str, Any]) -> dict[str, Any]:
+        """Run OSINT scan using WhatsMyName + OSINT-Framework + async engine."""
+        try:
+            from backend.services.osint.scanner import (
+                username_scan, email_scan, domain_scan, phone_scan,
+                person_search, detect_osint_target_type,
+            )
+        except ImportError as ie:
+            return {"success": False, "error": f"OSINT module unavailable: {ie}"}
+
+        target = (args.get("target") or "").strip()
+        scan_type = (args.get("scan_type") or "").strip().lower()
+        mode = (args.get("mode") or "quick").strip().lower()
+
+        if not target:
+            return {"success": False, "error": "Missing 'target' argument."}
+
+        if not scan_type:
+            scan_type = detect_osint_target_type(target)
+
+        try:
+            if scan_type == "username":
+                report = await username_scan(target, mode=mode)
+            elif scan_type == "email":
+                report = await email_scan(target)
+            elif scan_type == "domain":
+                report = await domain_scan(target)
+            elif scan_type == "phone":
+                report = await phone_scan(target)
+            elif scan_type == "person":
+                context = args.get("context", "")
+                report = await person_search(target, context=context)
+            else:
+                report = await username_scan(target, mode=mode)
+
+            return {
+                "success": True,
+                "scan_type": report.scan_type,
+                "target": report.target,
+                "hits_count": len(report.hits),
+                "hits": [
+                    {"platform": h.platform, "url": h.url, "category": h.category, "note": h.note}
+                    for h in report.hits
+                ],
+                "pivots": report.pivots[:15],
+                "stats": report.stats,
+                "elapsed": f"{report.elapsed:.1f}s",
+                "markdown": report.to_markdown(),
+                "framework_tools": report.framework_tools[:6],
+            }
+        except Exception as exc:
+            logger.exception("OSINT scan error")
+            return {"success": False, "error": str(exc)}
+
+    registry.register(
+        ToolDefinition(
+            id="osint_scan",
+            name="OSINT Scanner",
+            description=(
+                "Open-Source Intelligence (OSINT) scan for a username, email address, domain, "
+                "phone number, or real person name. "
+                "Checks 690+ platforms (WhatsMyName), certificate transparency, WHOIS/RDAP, DNS, "
+                "GitHub commit exposure, Gravatar, Keybase, crt.sh subdomains, and generates "
+                "investigative dorks. Use when user asks to investigate, find, search, or lookup "
+                "a person, username, handle, email, phone, or domain. "
+                "auto-detects target type if not specified."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "The username, email, domain, phone number, or person name to investigate.",
+                    },
+                    "scan_type": {
+                        "type": "string",
+                        "enum": ["username", "email", "domain", "phone", "person", "auto"],
+                        "description": "Type of OSINT scan. Leave blank or 'auto' for automatic detection.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["quick", "deep"],
+                        "description": "'quick' scans top ~150 platforms (seconds); 'deep' scans all 690+ (1-2 min). Default: quick.",
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional extra context for person search (e.g. city, company, known alias).",
+                    },
+                },
+                "required": ["target"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=180,
+        ),
+        _executor_osint_scan,
+    )
+
+    # ── 24. OSINT Framework Browser (search & recommend tools) ────────────────
+    async def _executor_osint_framework(args: dict[str, Any]) -> dict[str, Any]:
+        """Search the OSINT Framework catalog and return recommended tools."""
+        try:
+            from backend.services.osint.data_manager import search_arf, get_arf_categories
+        except ImportError as ie:
+            return {"success": False, "error": f"OSINT module unavailable: {ie}"}
+
+        query = (args.get("query") or "").strip()
+        category = (args.get("category") or "").strip()
+
+        if not query and not category:
+            categories = get_arf_categories()
+            return {
+                "success": True,
+                "categories": categories,
+                "message": "OSINT Framework categories. Use query + category to find specific tools.",
+            }
+
+        results = search_arf(query, category_filter=category, max_results=15)
+        if not results:
+            return {
+                "success": True,
+                "results": [],
+                "message": f"No OSINT Framework tools matched '{query}' in category '{category}'.",
+            }
+
+        lines = [f"### 🔍 OSINT Framework Tools — `{query or category}`\n"]
+        for t in results:
+            lines.append(
+                f"- **{t['name']}** [{t.get('pricing','?')}] `{t.get('category','')}`  \n"
+                f"  {t.get('description','')[:150]}  \n"
+                f"  Input: `{t.get('input','')}` → Output: `{t.get('output','')}` | "
+                f"OPSEC: `{t.get('opsec','')}` | 🔗 {t.get('url','')}"
+            )
+
+        return {
+            "success": True,
+            "count": len(results),
+            "results": results,
+            "markdown": "\n".join(lines),
+        }
+
+    registry.register(
+        ToolDefinition(
+            id="osint_framework",
+            name="OSINT Framework Browser",
+            description=(
+                "Search the OSINT Framework (osintframework.com) catalog of 500+ free OSINT tools "
+                "and resources, categorised by Username, Email, Domain, IP, Phone, People Search, "
+                "Social Networks, and more. Returns tool descriptions, URLs, free/paid status, "
+                "OPSEC level, and best-use-case guidance. "
+                "Use when user asks what OSINT tools to use, or needs tool recommendations."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords to search for (e.g. 'username', 'email lookup', 'phone', 'reverse image').",
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Filter by OSINT Framework top-level category (e.g. 'Username', 'Email', 'Domain', 'Phone', 'People', 'Social Networks').",
+                    },
+                },
+                "required": [],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=30,
+        ),
+        _executor_osint_framework,
+    )
+
     return registry
 
 

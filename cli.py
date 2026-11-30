@@ -576,6 +576,16 @@ def print_help() -> None:
             ("— OWASP ZAP Auto-Scanner —", ""),
             ("zap scan <URL>",             "Full ZAP scan: spider + active scan + report"),
             ("",                           ""),
+            ("— OSINT Investigation —",    ""),
+            ("/osint <target>",            "OSINT scan: auto-detects username/email/domain/phone/person"),
+            ("/osint user <username>",     "Username search across 690+ platforms (WhatsMyName)"),
+            ("/osint email <email>",       "Email registration & breach check (Gravatar/GitHub/HIBP/crt.sh)"),
+            ("/osint domain <domain>",     "Domain WHOIS/RDAP, cert transparency, DNS, subdomain enum"),
+            ("/osint phone <number>",      "Phone number public dorks & metadata"),
+            ("/osint person <full name>",  "People search: Google/LinkedIn/GitHub/social dorks"),
+            ("/osint deep <target>",       "Deep scan — all 690+ platforms (slower)"),
+            ("osint framework",           "Browse OSINT Framework tool catalog by category"),
+            ("",                           ""),
             ("— Autonomous Security Scans —", ""),
             ("scan <target>",              "Full AI-driven security assessment"),
             ("nmap scan on <target>",      "Port & service discovery"),
@@ -636,6 +646,17 @@ _LOCAL_HOST_TASK_KEYWORDS = (
     "package", "packages", "apt ", "dpkg", "logs", "/var/log", "/home", "/etc", "~/",
     "ollama", "docker", "wifi", "bluetooth", "usb", "hardware", "kernel", "uptime",
     "permission", "permissions", "chown", "chmod",
+)
+
+# OSINT natural-language triggers (routed to osint_scan via chat AI)
+_OSINT_TASK_KEYWORDS = (
+    "osint", "investigate", "find information about", "find info about",
+    "search for person", "look up username", "lookup username",
+    "who is", "who owns", "find email", "find username", "find account",
+    "digital footprint", "track username", "search username",
+    "reverse email", "phone lookup", "find social media",
+    "open source intelligence", "people search", "find person",
+    "username search", "email search", "check username",
 )
 
 _EXPLICIT_SECURITY_TOOLS = (
@@ -723,6 +744,156 @@ def is_scan_request(text: str, has_target: bool = False) -> bool:
         return True
 
     return False
+
+
+async def _run_osint_cli(user_input: str, lower: str) -> None:
+    """
+    Handle /osint commands directly in the CLI with live progress bar.
+    Dispatches to the OSINT scanner engine and prints a formatted Markdown report.
+
+    Usage patterns:
+      /osint <target>              — auto-detect type
+      /osint user <username>       — force username scan
+      /osint email <addr>          — force email scan
+      /osint domain <domain>       — force domain scan
+      /osint phone <number>        — force phone scan
+      /osint person <full name>    — force person/name search
+      /osint deep <target>         — deep mode (all 690+ platforms)
+      osint framework [<query>]    — browse OSINT Framework catalog
+    """
+    from backend.services.osint.scanner import (
+        username_scan, email_scan, domain_scan, phone_scan,
+        person_search, detect_osint_target_type, OSINTReport,
+    )
+    from backend.services.osint.data_manager import search_arf, get_arf_categories
+
+    # Parse the command
+    raw = user_input.strip()
+    # strip leading /osint or osint
+    for prefix in ("/osint ", "osint "):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    else:
+        raw = raw.lstrip("/").strip()
+        if raw.lower().startswith("osint"):
+            raw = raw[5:].strip()
+
+    tokens = raw.strip().split(None, 1)
+
+    # osint framework
+    if not tokens or tokens[0].lower() == "framework":
+        query_str = tokens[1].strip() if len(tokens) > 1 else ""
+        rprint("\n[bold cyan]🔍 OSINT Framework Catalog[/bold cyan]")
+        if not query_str:
+            cats = get_arf_categories()
+            rprint("[dim]Top-level categories:[/dim]")
+            for c in cats:
+                rprint(f"  • [yellow]{c}[/yellow]")
+            rprint("\n[dim]Usage: /osint framework <query>  or  /osint framework <category>[/dim]")
+        else:
+            results = search_arf(query_str, max_results=12)
+            if results:
+                for t in results:
+                    rprint(
+                        f"  [bold]{t['name']}[/bold] [[cyan]{t.get('pricing','?')}[/cyan]] "
+                        f"[dim]{t.get('category','')}[/dim]"
+                    )
+                    rprint(f"    {t.get('description','')[:120]}")
+                    rprint(f"    🔗 [link={t.get('url','')}]{t.get('url','')}[/link]\n")
+            else:
+                rprint(f"[yellow]No tools found for '{query_str}'[/yellow]")
+        return
+
+    # Determine scan_type and target
+    type_aliases = {
+        "user": "username", "username": "username",
+        "email": "email", "mail": "email",
+        "domain": "domain", "site": "domain", "web": "domain",
+        "phone": "phone", "number": "phone", "tel": "phone",
+        "person": "person", "people": "person", "name": "person",
+        "deep": "auto",
+    }
+
+    mode = "quick"
+    scan_type = "auto"
+    target = ""
+
+    first = tokens[0].lower()
+    if first == "deep":
+        mode = "deep"
+        target = tokens[1].strip() if len(tokens) > 1 else ""
+        scan_type = "auto"
+    elif first in type_aliases:
+        scan_type = type_aliases[first]
+        target = tokens[1].strip() if len(tokens) > 1 else ""
+    else:
+        target = raw.strip()
+
+    if not target:
+        rprint("[yellow]Usage: /osint <target>  or  /osint user <username>  etc.[/yellow]")
+        return
+
+    if scan_type == "auto":
+        scan_type = detect_osint_target_type(target)
+
+    rprint(f"\n[bold cyan]🕵️  OSINT — {scan_type.upper()} scan:[/bold cyan] [yellow]{target}[/yellow]  "
+           f"[dim](mode: {mode})[/dim]")
+    rprint("[dim]Checking platforms... this may take a few seconds.[/dim]\n")
+
+    # Progress callback
+    _last_printed = [-1]
+
+    def _progress(checked: int, total: int, found: int) -> None:
+        pct = int(checked / total * 20)
+        bar = "█" * pct + "░" * (20 - pct)
+        line = (
+            f"\r  [{bar}] {checked}/{total}  "
+            f"✅ Found: {found}"
+        )
+        # Only reprint if changed to avoid flickering
+        if checked != _last_printed[0]:
+            print(line, end="", flush=True)
+            _last_printed[0] = checked
+
+    try:
+        if scan_type == "username":
+            report = await username_scan(target, mode=mode, on_progress=_progress)
+        elif scan_type == "email":
+            report = await email_scan(target, on_progress=_progress)
+        elif scan_type == "domain":
+            report = await domain_scan(target)
+        elif scan_type == "phone":
+            report = await phone_scan(target)
+        elif scan_type == "person":
+            report = await person_search(target)
+        else:
+            report = await username_scan(target, mode=mode, on_progress=_progress)
+    except Exception as exc:
+        rprint(f"\n[red]OSINT scan error: {exc}[/red]")
+        return
+
+    # Clear progress line
+    print("\r" + " " * 70 + "\r", end="", flush=True)
+
+    if HAS_RICH:
+        console.rule("[bold cyan]KALI AI — OSINT REPORT[/bold cyan]", style="cyan")
+        console.print(Markdown(report.to_markdown()))
+        console.rule(style="dim")
+    else:
+        print(report.to_markdown())
+
+    # Offer to save report
+    report_dir = ROOT / "reports"
+    report_dir.mkdir(exist_ok=True)
+    import re as _re
+    safe_name = _re.sub(r"[^a-zA-Z0-9_.-]", "_", target)
+    report_path = report_dir / f"osint_{safe_name}_{scan_type}.md"
+    try:
+        report_path.write_text(report.to_markdown(), encoding="utf-8")
+        rprint(f"\n[dim]📄 Report saved → [cyan]{report_path}[/cyan][/dim]")
+    except Exception:
+        pass
 
 
 async def run_chat(orchestrator, message: str, history: list[dict[str, str]]) -> None:
@@ -1244,6 +1415,13 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
 
         # ── Direct Shell Command Routing (after built-ins, before AI) ──────
         # Handles: ollama list, ls -la, nmap 192.168.1.1, ip a, !any_command, etc.
+
+        # ── /osint command ────────────────────────────────────────────────────
+        elif (lower.startswith(("/osint", "osint ")) or lower in ("osint", "osint framework")):
+            await _run_osint_cli(user_input, lower)
+            continue
+
+        # ─────────────────────────────────────────────────────────────────────
         try:
             from backend.services.system_executor import is_direct_shell_command, is_interactive_command
             _is_shell, _shell_cmd = is_direct_shell_command(user_input)
@@ -1350,6 +1528,13 @@ async def main() -> None:
 
     orchestrator = AgentOrchestrator()
     provider = get_active_provider(cfg)
+
+    # Kick off background OSINT data refresh (WhatsMyName + OSINT-Framework cache)
+    try:
+        from backend.services.osint.data_manager import refresh_data_async
+        refresh_data_async()
+    except Exception:
+        pass
 
     # One-shot mode
     if args.objective:

@@ -96,6 +96,19 @@ You serve TWO modes based on the user's intent:
      * open_browser       → Open Firefox/browser at a URL
      * open_tool_terminal → Launch a Kali tool against a target in a new terminal window
 
+   OSINT (OPEN-SOURCE INTELLIGENCE):
+     * osint_scan         → Scan a username, email, domain, phone, or person name via 690+
+                            platforms (WhatsMyName), cert transparency (crt.sh), WHOIS/RDAP,
+                            DNS, GitHub commit exposure, Gravatar, Keybase, breach check.
+                            Use when user asks to investigate/find/search/lookup a person,
+                            handle, email address, phone number, or domain.
+                            scan_type: auto | username | email | domain | phone | person
+                            mode: quick (default, fast) | deep (all 690+ platforms, 1-2 min)
+     * osint_framework    → Browse the OSINT Framework catalog (osintframework.com) —
+                            500+ free tools for Username, Email, Domain, IP, Phone, People,
+                            Social Networks, with OPSEC guidance. Use to recommend what
+                            tools/resources to use for a given investigation type.
+
    SELECTION GUIDE:
      * Quick recon        → nmap_scan → whatweb_scan → nuclei_scan
      * Full web pentest   → nmap_scan → whatweb_scan → gobuster_scan → nuclei_scan → nikto_scan → sslyze_scan
@@ -762,7 +775,10 @@ class AgentOrchestrator:
 
     def _get_chat_tools(self) -> list[ToolDefinition]:
         """Return utility/shell execution tools available during conversational chat."""
-        chat_tool_ids = ("execute_command", "open_terminal", "open_browser", "open_tool_terminal")
+        chat_tool_ids = (
+            "execute_command", "open_terminal", "open_browser", "open_tool_terminal",
+            "osint_scan", "osint_framework",
+        )
         tools: list[ToolDefinition] = []
         for tid in chat_tool_ids:
             defn = self._registry.get_definition(tid)

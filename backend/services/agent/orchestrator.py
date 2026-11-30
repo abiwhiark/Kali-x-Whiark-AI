@@ -325,60 +325,17 @@ class AgentOrchestrator:
                 "(e.g., `df -h`, `du -xh -d 1 / | sort -hr`, `ps aux`, etc.) and report real findings."
             )
         else:
-            # Build a focused instruction based on the attack chain pattern
-            pattern_name = self._decision_engine.classify_objective(objective, effective_target)
-            chain_tools = ', '.join(s.tool for s in attack_chain.steps)
-
-            # Targeted-intent instructions — tell the AI to do ONLY what's needed
-            intent_instructions = ""
-            if pattern_name == "sql_injection":
-                intent_instructions = (
-                    "\n\n**USER INTENT: SQL INJECTION TESTING ONLY**\n"
-                    "The user asked to check for SQL injection specifically.\n"
-                    "1. First use `curl_probe` or `execute_command` with curl to probe the target, find forms & URL params.\n"
-                    "2. Then run `sqlmap_scan` with --batch --level=3 --risk=2 --forms --crawl=2 --dbs on the target.\n"
-                    "3. If sqlmap finds injectable parameters, try to enumerate databases (--dbs) and tables (--tables).\n"
-                    "4. Report ALL injectable parameters with evidence, severity (CRITICAL for confirmed SQLi), and remediation.\n"
-                    "DO NOT run nmap, whatweb, gobuster, nikto, sslyze, or any recon tools. Go straight to SQL injection testing."
-                )
-            elif pattern_name == "xss_testing":
-                intent_instructions = (
-                    "\n\n**USER INTENT: XSS / CROSS-SITE SCRIPTING TESTING ONLY**\n"
-                    "Run nuclei with XSS templates or use execute_command for manual XSS payload testing.\n"
-                    "DO NOT run nmap, whatweb, gobuster, nikto, sslyze — only XSS-focused scanning."
-                )
-            elif pattern_name == "brute_force":
-                intent_instructions = (
-                    "\n\n**USER INTENT: BRUTE-FORCE / CREDENTIAL TESTING ONLY**\n"
-                    "Run hydra against the target service. DO NOT run recon scans."
-                )
-            elif pattern_name == "dir_enum":
-                intent_instructions = (
-                    "\n\n**USER INTENT: DIRECTORY / FILE ENUMERATION ONLY**\n"
-                    "Run gobuster or dirb to find hidden directories/files. DO NOT run full recon."
-                )
-            elif pattern_name == "quick_recon":
-                intent_instructions = (
-                    "\n\n**USER INTENT: QUICK RECON ONLY**\n"
-                    "Run nmap → whatweb → nuclei and stop. Keep it fast and minimal."
-                )
-            elif pattern_name in ("full_assessment", "web_recon"):
-                intent_instructions = (
-                    f"\n\nPlanned tools: {chain_tools}\n"
-                    "Execute the full planned assessment chain. After each tool, analyze "
-                    "findings and proceed to the next tool."
-                )
-
             initial_user_msg = (
                 f"Security Assessment\n"
                 f"User's exact request: {objective}\n"
                 f"Authorized target: {effective_target}\n"
-                f"Target type: {profile.target_type.value}\n"
-                f"Assessment pattern: {pattern_name}\n"
-                f"Planned tools: {chain_tools}"
-                f"{intent_instructions}\n\n"
-                "After each tool result, analyze the output for real vulnerabilities with CVSS severity, "
-                "evidence, and remediation. Generate a professional penetration test report at the end."
+                f"Target type: {profile.target_type.value}\n\n"
+                "You are an expert penetration tester. Read the user's request carefully and "
+                "autonomously choose the best tools for exactly what they asked. "
+                "Do NOT default to running every tool — pick only what matches the user's intent. "
+                "After each tool, analyze findings, then decide if more tools are needed or if "
+                "you have enough to write the report. Generate a professional penetration test "
+                "report at the end with CVSS severity, evidence, and remediation for every finding."
             )
 
         conversation: list[dict[str, Any]] = [
@@ -391,32 +348,18 @@ class AgentOrchestrator:
         executed_commands: set[str] = set()
         all_tool_names = {t.id for t in self._registry.get_all_definitions()}
 
-        # Whether user asked for one specific tool/technique only (not a broad assessment)
+        # Let the AI decide which tools to run and when to stop.
+        # is_single_tool_request only controls dedup: if the user named one specific tool
+        # (e.g. "run nmap on X"), stop after that tool finishes instead of looping.
         obj_lower = objective.lower()
-        is_targeted_intent = any(kw in obj_lower for kw in [
-            "sql injection", "sqli", "sqlmap", "xss", "cross-site",
-            "brute force", "bruteforce", "hydra", "directory", "gobuster",
-            "dir enum", "ssl check", "sslyze", "quick scan", "quick recon",
+        is_single_tool_request = any(kw in obj_lower for kw in [
+            "nmap", "port scan", "whatweb", "nuclei", "nikto",
+            "gobuster", "sqlmap", "wpscan", "sslyze", "zap",
+            "subfinder", "amass", "hydra", "enum4linux", "masscan",
+        ]) and not any(kw in obj_lower for kw in [
+            "full", "pentest", "penetration", "assessment", "audit",
+            "comprehensive", "scan for", "check for", "test for",
         ])
-        is_broad_assessment = any(kw in obj_lower for kw in [
-            "basic assessment", "security assessment", "full scan",
-            "audit", "comprehensive", "vulnerability assessment",
-        ]) and not is_targeted_intent
-
-        # For broad assessments: "pentest X" without specific vuln type
-        if not is_broad_assessment and not is_targeted_intent:
-            is_broad_assessment = (
-                any(kw in obj_lower for kw in ["pentest", "penetration", "full"])
-                and not is_targeted_intent
-            )
-
-        is_single_tool_request = is_targeted_intent or not is_broad_assessment
-        if is_single_tool_request and not is_targeted_intent:
-            is_single_tool_request = any(kw in obj_lower for kw in [
-                "nmap", "port scan", "open port", "whatweb", "tech stack", "cms",
-                "nuclei", "cve", "sslyze", "ssl", "tls", "https", "nikto",
-                "zap", "gobuster", "sqlmap", "wpscan", "subfinder", "amass",
-            ])
 
         try:
             while step_number < max_iterations:

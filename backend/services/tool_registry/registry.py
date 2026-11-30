@@ -2070,11 +2070,9 @@ def create_registry() -> ToolRegistry:
         _executor_osint_framework,
     )
 
+    # ── Register red team exploitation tools and return ───────────────────────
+    _register_redteam_tools(registry)
     return registry
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# RED TEAM EXPLOITATION TOOLS
 # Added for active exploitation after vulnerability discovery.
 # All tools require explicit user consent (authorized targets only).
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2674,10 +2672,6 @@ def _register_redteam_tools(registry: "ToolRegistry") -> None:
         ),
         _real_reverse_shell_handler,
     )
-
-
-    _register_redteam_tools(registry)
-    return registry
 
 
 # Backward-compatible alias

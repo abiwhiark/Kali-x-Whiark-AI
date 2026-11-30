@@ -171,6 +171,7 @@ class GeminiClient:
         func_decls: list[dict[str, Any]],
         system_prompt: str = "",
         temperature: float = 0.2,
+        strip_thought_signatures: bool = False,
     ) -> dict[str, Any]:
         """Build JSON request payload for Gemini v1beta generateContent REST API."""
         contents: list[dict[str, Any]] = []
@@ -192,8 +193,18 @@ class GeminiClient:
                 })
             elif role == "model_function_call":
                 raw_parts = msg.get("raw_parts")
-                if isinstance(raw_parts, list) and raw_parts:
-                    call_parts = raw_parts
+                # Use raw_parts (which carry thought_signature) ONLY when NOT switching models.
+                # Thought signatures are model-specific — sending model A's signature to model B
+                # always returns HTTP 400 "missing thought_signature" on every fallback attempt.
+                if isinstance(raw_parts, list) and raw_parts and not strip_thought_signatures:
+                    # Strip any thought_signature fields from parts to avoid cross-model errors
+                    call_parts = []
+                    for part in raw_parts:
+                        if isinstance(part, dict):
+                            clean = {k: v for k, v in part.items() if k != "thought_signature"}
+                            call_parts.append(clean)
+                        else:
+                            call_parts.append(part)
                 else:
                     call_parts = [{
                         "functionCall": {
@@ -343,12 +354,20 @@ class GeminiClient:
 
         has_raw_parts = any(isinstance(m.get("raw_parts"), list) and m.get("raw_parts") for m in messages)
         rest_payload: dict[str, Any] | None = None
+        rest_payload_stripped: dict[str, Any] | None = None
 
-        def _get_rest_payload() -> dict[str, Any]:
-            nonlocal rest_payload
+        def _get_rest_payload(strip_sigs: bool = False) -> dict[str, Any]:
+            nonlocal rest_payload, rest_payload_stripped
+            if strip_sigs:
+                if rest_payload_stripped is None:
+                    rest_payload_stripped = self._build_rest_payload(
+                        messages, func_decls, system_prompt, temperature=temperature,
+                        strip_thought_signatures=True,
+                    )
+                return rest_payload_stripped
             if rest_payload is None:
                 rest_payload = self._build_rest_payload(
-                    messages, func_decls, system_prompt, temperature=temperature
+                    messages, func_decls, system_prompt, temperature=temperature,
                 )
             return rest_payload
 
@@ -358,6 +377,7 @@ class GeminiClient:
         tried: set[str] = set()
         queue = list(candidate_models)
         discovered_added = False
+        is_fallback = False  # True once we've moved past the primary model
 
         while queue:
             attempt_model = queue.pop(0)
@@ -373,6 +393,10 @@ class GeminiClient:
                 or has_raw_parts
                 or bool(func_decls)   # <-- force REST whenever tools are active
             )
+            # When falling back to a different model, strip thought_signatures from the payload.
+            # Thought signatures are model-specific — sending model A's signature to model B
+            # always causes HTTP 400 "Function call is missing a thought_signature" errors.
+            strip_sigs = is_fallback and has_raw_parts
             try:
                 if not use_rest:
                     sdk_response = await asyncio.wait_for(
@@ -386,7 +410,10 @@ class GeminiClient:
                     )
                 else:
                     rest_response = await asyncio.wait_for(
-                        asyncio.to_thread(self._generate_via_rest, attempt_model, _get_rest_payload()),
+                        asyncio.to_thread(
+                            self._generate_via_rest, attempt_model,
+                            _get_rest_payload(strip_sigs=strip_sigs),
+                        ),
                         timeout=30.0,
                     )
                 if attempt_model != self._model_name:
@@ -397,6 +424,7 @@ class GeminiClient:
             except Exception as e:
                 err = str(e)
                 last_error = err
+                is_fallback = True  # Every subsequent attempt is a fallback
                 if "404" in err or "no longer available" in err or "NOT_FOUND" in err:
                     logger.debug("Model %s not found (404), trying next model...", attempt_model)
                     if not discovered_added:
@@ -413,7 +441,23 @@ class GeminiClient:
                     logger.debug("Rate limit on %s (429), trying next fallback model...", attempt_model)
                     continue
                 elif "INVALID_ARGUMENT" in err and "thought_signature" in err:
-                    # thought_signature errors are only shown at debug level to reduce noise
+                    # thought_signature errors: strip sigs and retry the SAME model once
+                    if not strip_sigs and has_raw_parts:
+                        logger.debug("thought_signature error on %s — retrying with stripped sigs...", attempt_model)
+                        try:
+                            rest_response = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    self._generate_via_rest, attempt_model,
+                                    _get_rest_payload(strip_sigs=True),
+                                ),
+                                timeout=30.0,
+                            )
+                            if attempt_model != self._model_name:
+                                logger.warning("Switched to working model: %s", attempt_model)
+                                self._model_name = attempt_model
+                            break
+                        except Exception:
+                            pass
                     logger.debug("thought_signature error on %s, trying next...", attempt_model)
                     continue
                 elif "INVALID_ARGUMENT" in err and "v1beta" not in err:

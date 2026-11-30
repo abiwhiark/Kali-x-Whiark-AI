@@ -87,6 +87,8 @@ You serve TWO modes based on the user's intent:
      * dnsrecon_scan      → Full DNS record enumeration (A, MX, NS, TXT, AXFR)
 
    EXPLOITATION & POST-EXPLOITATION (RED TEAM):
+     * target_check       → Pre-flight DNS/HTTP reachability check — use FIRST before any exploit
+     * http_sqli_test     → Pure-Python SQL injection tester (no sqlmap needed — fast fallback)
      * sqlmap_scan        → SQL injection detection
      * sqlmap_exploit     → Exploit confirmed SQLi: dump databases, tables, data, OS shell
      * xss_exploit        → Test & exploit XSS (reflected/stored) using dalfox or curl probes
@@ -119,15 +121,17 @@ You serve TWO modes based on the user's intent:
                             tools/resources to use for a given investigation type.
 
    SELECTION GUIDE:
+     * ALWAYS start exploit/attack tasks with target_check to confirm the target is online!
      * Quick recon        → nmap_scan → whatweb_scan → nuclei_scan
-     * SQL injection test → curl_probe → sqlmap_scan  (ONLY these two — no nmap flood)
-     * SQL injection exploit → sqlmap_scan → sqlmap_exploit (action=dbs → tables → dump)
-     * XSS testing        → curl_probe → nuclei_scan (xss templates) → xss_exploit
-     * XSS exploitation   → xss_exploit
-     * LFI testing        → lfi_exploit
-     * RCE / cmd inject   → rce_test
+     * SQL injection test → target_check → http_sqli_test → sqlmap_scan (no nmap/gobuster flood)
+     * SQL injection exploit → target_check → sqlmap_exploit (action=dbs → tables → dump)
+     * SQLi (no sqlmap)   → target_check → http_sqli_test (pure Python, confirms SQLi without sqlmap)
+     * XSS testing        → target_check → xss_exploit
+     * XSS exploitation   → target_check → xss_exploit
+     * LFI testing        → target_check → lfi_exploit
+     * RCE / cmd inject   → target_check → rce_test
      * Reverse shell      → msfvenom_payload → reverse_shell_handler
-     * Metasploit exploit → metasploit (set module + options)
+     * Metasploit exploit → target_check → metasploit (set module + options)
      * Directory enum     → gobuster_scan → nuclei_scan (exposures)
      * Brute force        → brute_force (or hydra_scan)
      * Full web pentest   → nmap_scan → whatweb_scan → gobuster_scan → nuclei_scan → nikto_scan → sslyze_scan
@@ -363,20 +367,25 @@ class AgentOrchestrator:
             if any(kw in obj_lower for kw in ["dump database", "dump db", "dump tables", "extract database", "enumerate database", "get databases", "list databases", "dump data"]):
                 exploit_guidance = (
                     "EXPLOITATION TASK — DATABASE DUMP:\n"
-                    "The user wants to dump databases via SQL injection. Follow this sequence:\n"
-                    "1. Call `sqlmap_exploit` with action='dbs' to enumerate all databases.\n"
-                    "2. If databases found, call `sqlmap_exploit` with action='tables' and the database name.\n"
-                    "3. If tables found, call `sqlmap_exploit` with action='dump' to extract the data.\n"
-                    "Do NOT run nmap, curl_probe, gobuster, or other recon tools — go straight to sqlmap_exploit.\n"
-                    "If sqlmap is not installed, tell the user: sudo apt install sqlmap"
+                    "The user wants to dump databases via SQL injection. Follow this EXACT sequence:\n"
+                    "1. Call `target_check` first to verify the target is online. If UNREACHABLE, stop and report.\n"
+                    "2. If online: call `sqlmap_exploit` with action='dbs' to enumerate all databases.\n"
+                    "   If the URL has no query params, sqlmap_exploit will auto-discover injectable endpoints.\n"
+                    "3. If databases found: call `sqlmap_exploit` with action='tables' and the database name.\n"
+                    "4. If tables found: call `sqlmap_exploit` with action='dump' to extract data.\n"
+                    "5. If sqlmap fails: call `http_sqli_test` as a pure-Python fallback.\n"
+                    "Do NOT run nmap, curl_probe, gobuster — go straight to target_check then sqlmap_exploit.\n"
+                    "If the target is offline, tell the user clearly and suggest: testphp.vulnweb.com"
                 )
             elif any(kw in obj_lower for kw in ["exploit sql", "sql inject", "sqli", "test for sql"]):
                 exploit_guidance = (
                     "SQL INJECTION TASK:\n"
-                    "1. Call `sqlmap_scan` to detect injectable parameters.\n"
-                    "2. If SQLi confirmed, call `sqlmap_exploit` with action='dbs' to enumerate databases.\n"
-                    "3. Continue dumping if requested. Report all injectable parameters with CVSS severity.\n"
-                    "Do NOT run gobuster or unrelated tools unless the user asked for them."
+                    "1. Call `target_check` first to verify the target is online.\n"
+                    "2. Call `http_sqli_test` for quick pure-Python SQLi confirmation.\n"
+                    "3. Call `sqlmap_scan` for full automated detection.\n"
+                    "4. If SQLi confirmed: call `sqlmap_exploit` with action='dbs' to enumerate databases.\n"
+                    "Report all injectable parameters with CVSS severity.\n"
+                    "Do NOT run gobuster or unrelated tools unless the user asked."
                 )
             elif any(kw in obj_lower for kw in ["xss", "cross site script", "exploit xss"]):
                 exploit_guidance = (

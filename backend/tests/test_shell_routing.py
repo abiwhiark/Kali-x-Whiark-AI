@@ -285,3 +285,60 @@ def test_cli_scan_request_and_execute_command_registry():
 
     r = create_registry()
     assert r.tool_exists("execute_command")
+
+
+def test_gemini_handles_none_parts_and_preserves_thought_signature():
+    import asyncio
+    from types import SimpleNamespace
+    from backend.services.gemini.client import GeminiClient
+    from backend.services.tool_registry.registry import create_registry
+
+    # 1. _parse_rest_response handles null content / null parts safely
+    resp_null = GeminiClient._parse_rest_response({"candidates": [{"content": None, "finishReason": "SAFETY"}]})
+    assert resp_null.text == ""
+    assert resp_null.function_call is None
+
+    # 2. _parse_rest_response captures raw_parts (including thoughtSignature)
+    raw_parts = [{"functionCall": {"name": "execute_command", "args": {"command": "ls /usr"}}, "thoughtSignature": "sig123"}]
+    resp_fc = GeminiClient._parse_rest_response({"candidates": [{"content": {"role": "model", "parts": raw_parts}}]})
+    assert resp_fc.function_call == {"name": "execute_command", "args": {"command": "ls /usr"}}
+    assert resp_fc.raw_parts == raw_parts
+
+    # 3. _build_rest_payload preserves raw_parts when present on model_function_call
+    payload = GeminiClient._build_rest_payload(
+        [
+            {"role": "user", "content": "what is in /usr"},
+            {"role": "model_function_call", "name": "execute_command", "args": {"command": "ls /usr"}, "raw_parts": raw_parts},
+            {"role": "function_result", "name": "execute_command", "content": {"stdout": "bin\nlib\n"}},
+        ],
+        [],
+    )
+    assert payload["contents"][1]["parts"] == raw_parts
+
+    # 4. SDK response with Candidate.content.parts=None must not raise "'NoneType' object is not iterable"
+    reg = create_registry()
+    tools = [reg.get_definition("execute_command")]
+    client = GeminiClient(api_key="AQ.Dummy", model="gemini-2.5-flash")
+
+    calls = {"n": 0}
+
+    def fake_generate_content(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return SimpleNamespace(candidates=[SimpleNamespace(
+                content=SimpleNamespace(parts=None),
+                finish_reason="MALFORMED_FUNCTION_CALL",
+            )])
+        return SimpleNamespace(candidates=[SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(
+                function_call=None,
+                text='{"tool_call": {"name": "execute_command", "arguments": {"command": "ls -la /usr"}}}',
+            )]),
+            finish_reason="STOP",
+        )])
+
+    client._client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    res = asyncio.run(client.chat([{"role": "user", "content": "what is there in /usr"}], tools))
+    assert calls["n"] == 2
+    assert "execute_command" in res.text
+

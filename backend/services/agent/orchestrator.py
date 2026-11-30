@@ -897,7 +897,10 @@ class AgentOrchestrator:
                     except Exception:
                         pass
 
-                messages.append({"role": "model_function_call", "name": fc_name, "args": fc_args})
+                fc_msg: dict[str, Any] = {"role": "model_function_call", "name": fc_name, "args": fc_args}
+                if getattr(resp, "raw_parts", None):
+                    fc_msg["raw_parts"] = resp.raw_parts
+                messages.append(fc_msg)
                 messages.append({
                     "role": "function_result",
                     "name": fc_name,

@@ -42,6 +42,7 @@ class AIResponse:
         demo: bool = False,
         plan_text: str | None = None,
         provider: str = "",
+        raw_parts: list[dict[str, Any]] | None = None,
     ):
         self.text = text
         self.function_call = function_call
@@ -49,6 +50,7 @@ class AIResponse:
         self.demo = demo
         self.plan_text = plan_text
         self.provider = provider
+        self.raw_parts = raw_parts
 
     @property
     def has_function_call(self) -> bool:
@@ -185,14 +187,19 @@ class GeminiClient:
                     }],
                 })
             elif role == "model_function_call":
-                contents.append({
-                    "role": "model",
-                    "parts": [{
+                raw_parts = msg.get("raw_parts")
+                if isinstance(raw_parts, list) and raw_parts:
+                    call_parts = raw_parts
+                else:
+                    call_parts = [{
                         "functionCall": {
                             "name": msg["name"],
                             "args": msg.get("args") or {},
                         }
-                    }],
+                    }]
+                contents.append({
+                    "role": "model",
+                    "parts": call_parts,
                 })
             else:
                 gemini_role = "user" if role == "user" else "model"
@@ -240,7 +247,10 @@ class GeminiClient:
         candidates = resp_json.get("candidates") or []
         if not candidates:
             return AIResponse(text="No response generated.", provider="gemini")
-        parts = candidates[0].get("content", {}).get("parts") or []
+        first = candidates[0] if isinstance(candidates[0], dict) else {}
+        content = first.get("content") or {}
+        parts = content.get("parts") or []
+        finish_reason = str(first.get("finishReason") or "stop")
         text_parts = [p["text"] for p in parts if isinstance(p, dict) and p.get("text")]
         for part in parts:
             if isinstance(part, dict) and part.get("functionCall"):
@@ -253,8 +263,13 @@ class GeminiClient:
                     },
                     finish_reason="function_call",
                     provider="gemini",
+                    raw_parts=parts,
                 )
-        return AIResponse(text="\n".join(text_parts) if text_parts else "", provider="gemini")
+        return AIResponse(
+            text="\n".join(text_parts) if text_parts else "",
+            finish_reason=finish_reason,
+            provider="gemini",
+        )
 
     async def chat(
         self,
@@ -262,6 +277,7 @@ class GeminiClient:
         tools: list[ToolDefinition],
         system_prompt: str = "",
         temperature: float = 0.2,
+        _allow_empty_tool_retry: bool = True,
     ) -> AIResponse:
         import asyncio
 
@@ -271,9 +287,11 @@ class GeminiClient:
         # ── Path A: Official google-genai SDK ──────────────────────────
         sdk_config = None
         sdk_contents = None
+        sdk_supports_thought_sig = False
         if self._client is not None:
             try:
                 from google.genai import types
+                sdk_supports_thought_sig = "thought_signature" in getattr(types.Part, "model_fields", {})
                 gemini_tools = [types.Tool(function_declarations=[
                     types.FunctionDeclaration(
                         name=fd["name"],
@@ -319,11 +337,16 @@ class GeminiClient:
             except ImportError:
                 self._client = None
 
-        rest_payload = (
-            self._build_rest_payload(messages, func_decls, system_prompt, temperature=temperature)
-            if self._client is None
-            else None
-        )
+        has_raw_parts = any(isinstance(m.get("raw_parts"), list) and m.get("raw_parts") for m in messages)
+        rest_payload: dict[str, Any] | None = None
+
+        def _get_rest_payload() -> dict[str, Any]:
+            nonlocal rest_payload
+            if rest_payload is None:
+                rest_payload = self._build_rest_payload(
+                    messages, func_decls, system_prompt, temperature=temperature
+                )
+            return rest_payload
 
         sdk_response = None
         rest_response = None
@@ -337,8 +360,15 @@ class GeminiClient:
             if attempt_model in tried:
                 continue
             tried.add(attempt_model)
+            # Gemini 3 models require thoughtSignature preservation on multi-turn tool calls;
+            # fall back to v1beta REST transport when the installed google-genai SDK lacks it.
+            use_rest = (
+                self._client is None
+                or has_raw_parts
+                or ("gemini-3" in attempt_model.lower() and bool(func_decls) and not sdk_supports_thought_sig)
+            )
             try:
-                if self._client is not None:
+                if not use_rest:
                     sdk_response = await asyncio.wait_for(
                         asyncio.to_thread(
                             self._client.models.generate_content,
@@ -350,7 +380,7 @@ class GeminiClient:
                     )
                 else:
                     rest_response = await asyncio.wait_for(
-                        asyncio.to_thread(self._generate_via_rest, attempt_model, rest_payload),
+                        asyncio.to_thread(self._generate_via_rest, attempt_model, _get_rest_payload()),
                         timeout=30.0,
                     )
                 if attempt_model != self._model_name:
@@ -401,18 +431,39 @@ class GeminiClient:
             )
 
         if rest_response is not None:
-            return self._parse_rest_response(rest_response)
+            parsed = self._parse_rest_response(rest_response)
+            if (
+                not parsed.text
+                and not parsed.function_call
+                and tools
+                and _allow_empty_tool_retry
+            ):
+                logger.info(
+                    "Gemini returned empty/malformed tool response (%s); retrying with JSON tool prompt.",
+                    parsed.finish_reason,
+                )
+                json_sys = _build_json_tools_prompt(tools, system_prompt)
+                return await self.chat(
+                    messages,
+                    [],
+                    system_prompt=json_sys,
+                    temperature=temperature,
+                    _allow_empty_tool_retry=False,
+                )
+            return parsed
 
-        if not sdk_response or not sdk_response.candidates:
+        candidates = getattr(sdk_response, "candidates", None) or []
+        if not sdk_response or not candidates:
             return AIResponse(text="No response generated.", provider="gemini")
 
-        candidate = sdk_response.candidates[0]
-        parts = candidate.content.parts if candidate.content else []
+        candidate = candidates[0]
+        content_obj = getattr(candidate, "content", None)
+        parts = (getattr(content_obj, "parts", None) if content_obj is not None else None) or []
 
         for part in parts:
-            if part.function_call:
-                fc = part.function_call
-                text_parts = [p.text for p in parts if p.text]
+            fc = getattr(part, "function_call", None)
+            if fc:
+                text_parts = [p.text for p in parts if getattr(p, "text", None)]
                 return AIResponse(
                     text="\n".join(text_parts) if text_parts else "",
                     function_call={"name": fc.name, "args": dict(fc.args) if fc.args else {}},
@@ -420,7 +471,21 @@ class GeminiClient:
                     provider="gemini",
                 )
 
-        text_parts = [p.text for p in parts if p.text]
+        text_parts = [p.text for p in parts if getattr(p, "text", None)]
+        if not text_parts and tools and _allow_empty_tool_retry:
+            finish_reason = str(getattr(candidate, "finish_reason", "") or "")
+            logger.info(
+                "Gemini SDK returned empty parts (%s); retrying with JSON tool prompt.",
+                finish_reason,
+            )
+            json_sys = _build_json_tools_prompt(tools, system_prompt)
+            return await self.chat(
+                messages,
+                [],
+                system_prompt=json_sys,
+                temperature=temperature,
+                _allow_empty_tool_retry=False,
+            )
         return AIResponse(text="\n".join(text_parts) if text_parts else "", provider="gemini")
 
     async def simple_chat(self, message: str, history: list[dict] | None = None, system_prompt: str = "") -> str:

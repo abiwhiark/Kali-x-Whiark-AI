@@ -1209,7 +1209,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 rprint(f"  [red]Model switch error:[/red] {_me}")
             continue
 
-        elif lower in ("/models", "models", "list models"):
+        elif lower in ("/models", "models", "list models", "ollama models", "/ollama models"):
             _show_models_menu(cfg, orchestrator)
             continue
 

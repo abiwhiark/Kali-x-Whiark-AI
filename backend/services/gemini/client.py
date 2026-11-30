@@ -398,7 +398,7 @@ class GeminiClient:
                 err = str(e)
                 last_error = err
                 if "404" in err or "no longer available" in err or "NOT_FOUND" in err:
-                    logger.warning("Model %s not found (404), trying next model...", attempt_model)
+                    logger.debug("Model %s not found (404), trying next model...", attempt_model)
                     if not discovered_added:
                         discovered_added = True
                         if self._discovered_models is None:
@@ -410,13 +410,17 @@ class GeminiClient:
                                 queue.insert(0, m)
                     continue
                 elif "RESOURCE_EXHAUSTED" in err or "429" in err:
-                    logger.warning("Rate limit on %s (429), trying next fallback model...", attempt_model)
+                    logger.debug("Rate limit on %s (429), trying next fallback model...", attempt_model)
+                    continue
+                elif "INVALID_ARGUMENT" in err and "thought_signature" in err:
+                    # thought_signature errors are only shown at debug level to reduce noise
+                    logger.debug("thought_signature error on %s, trying next...", attempt_model)
                     continue
                 elif "INVALID_ARGUMENT" in err and "v1beta" not in err:
-                    logger.error("Gemini API error on %s: %s", attempt_model, err)
+                    logger.debug("Gemini API error on %s: %s", attempt_model, err)
                     continue
                 else:
-                    logger.warning("Gemini error on %s: %s, trying next...", attempt_model, err[:150])
+                    logger.debug("Gemini error on %s: %s, trying next...", attempt_model, err[:150])
                     continue
         else:
             logger.warning("All Gemini models failed (%s).", last_error[:150])

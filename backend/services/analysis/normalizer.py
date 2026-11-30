@@ -207,6 +207,11 @@ class FindingNormalizer:
 
         for item in items:
             desc = item.get("description", "")
+
+            # Skip failed/error entries — they are tool errors, not real findings
+            if not desc or desc.startswith("[FAIL]") or desc.startswith("[ERROR]") or "unable to connect" in desc.lower():
+                continue
+
             uri = item.get("uri", "/")
             sev = Severity.MEDIUM if "directory listing" in desc.lower() else Severity.LOW
 

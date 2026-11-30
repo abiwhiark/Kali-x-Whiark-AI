@@ -330,10 +330,13 @@ _AI_WRAPPED_KALI_TOOLS: set[str] = {
 }
 
 # Commands that overlap with common English words (only treat as CLI when syntax is clearly shell-like).
+# NOTE: "test", "check", "find" are intentionally excluded — they are in _NATURAL_LANGUAGE_STARTERS
+# and must NOT trigger shell routing for natural-language pentest requests like
+# "test for sql injection on ..." or "check for vulnerabilities on ...".
 _ENGLISH_WORD_COMMANDS: set[str] = {
-    "who", "id", "find", "host", "file", "test", "time", "watch", "man",
+    "who", "id", "host", "file", "time", "watch", "man",
     "sleep", "kill", "free", "df", "du", "env", "stat", "make", "date",
-    "users", "groups", "which", "whereis", "type", "read", "write", "check",
+    "users", "groups", "which", "whereis", "type", "read", "write",
 }
 
 _BARE_STATUS_COMMANDS: set[str] = {

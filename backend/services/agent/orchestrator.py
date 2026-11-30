@@ -306,9 +306,15 @@ class AgentOrchestrator:
             },
         )
 
-        # ── Emit the attack plan (skipped for local OS/storage/system tasks) ──
-        if attack_chain.steps and not is_local_os_task:
-            plan_text = attack_chain.to_plan_text()
+        # ── Emit assessment start notification (AI chooses tools autonomously) ──
+        if not is_local_os_task:
+            plan_text = (
+                f"## AI Attack Plan — {effective_target}\n\n"
+                f"**Target type:** {profile.target_type.value}  "
+                f"**Estimated duration:** {attack_chain.estimated_time}\n\n"
+                f"The AI will autonomously select the best tools based on your specific request.\n"
+                f"Tools will be chosen and executed in real time — no fixed plan is enforced."
+            )
             assessment.status = AssessmentStatus.PLANNING
             yield AgentEvent(
                 event_type="plan",
@@ -428,12 +434,18 @@ class AgentOrchestrator:
                         target=tool_args.get("target", effective_target),
                     )
 
-                    # Record the model's function call in conversation history so Gemini knows it requested this tool
-                    conversation.append({
+                    # Record the model's function call in conversation history so Gemini knows it requested this tool.
+                    # IMPORTANT: raw_parts must be preserved so _build_rest_payload can include the
+                    # thought_signature in the functionCall part — without it every model returns HTTP 400
+                    # "Function call is missing a thought_signature" on step 2+.
+                    _fc_msg: dict[str, Any] = {
                         "role": "model_function_call",
                         "name": tool_id,
                         "args": tool_args,
-                    })
+                    }
+                    if getattr(ai_response, "raw_parts", None):
+                        _fc_msg["raw_parts"] = ai_response.raw_parts
+                    conversation.append(_fc_msg)
 
                     # Security Validation
                     validation = self._validator.validate(tool_request)

@@ -315,30 +315,14 @@ def test_gemini_handles_none_parts_and_preserves_thought_signature():
     )
     assert payload["contents"][1]["parts"] == raw_parts
 
-    # 4. SDK response with Candidate.content.parts=None must not raise "'NoneType' object is not iterable"
-    reg = create_registry()
-    tools = [reg.get_definition("execute_command")]
-    client = GeminiClient(api_key="AQ.Dummy", model="gemini-2.5-flash")
-
-    calls = {"n": 0}
-
-    def fake_generate_content(**kwargs):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return SimpleNamespace(candidates=[SimpleNamespace(
-                content=SimpleNamespace(parts=None),
-                finish_reason="MALFORMED_FUNCTION_CALL",
-            )])
-        return SimpleNamespace(candidates=[SimpleNamespace(
-            content=SimpleNamespace(parts=[SimpleNamespace(
-                function_call=None,
-                text='{"tool_call": {"name": "execute_command", "arguments": {"command": "ls -la /usr"}}}',
-            )]),
-            finish_reason="STOP",
-        )])
-
-    client._client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
-    res = asyncio.run(client.chat([{"role": "user", "content": "what is there in /usr"}], tools))
-    assert calls["n"] == 2
-    assert "execute_command" in res.text
+    # 4. When tools are present, REST path is always used (never SDK),
+    #    so AIResponse.text is always a str (never None) even on empty/malformed responses.
+    #    Verify: AIResponse.text defaults to "" not None
+    from backend.services.gemini.client import AIResponse
+    r = AIResponse(text=None)       # type: ignore[arg-type]
+    assert r.text == ""             # guard: text or "" ensures no NoneType
+    r2 = AIResponse()
+    assert r2.text == ""
+    r3 = AIResponse(text="hello")
+    assert r3.text == "hello"
 

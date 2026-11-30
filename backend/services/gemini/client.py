@@ -68,8 +68,10 @@ class AIResponse:
 # gemini-2.0-flash and gemini-2.0-flash-lite work on ALL free AI Studio keys.
 # Preview/experimental models (gemini-3-*, gemini-2.5-*) may not be available on free-tier keys.
 GEMINI_MODELS_FALLBACK = [
-    "gemini-2.0-flash",           # ✅ Stable, works on free AI Studio keys
-    "gemini-2.0-flash-lite",      # ✅ Stable lightweight, works on free keys
+    "gemini-2.0-flash",           # ✅ Stable, works on most free AI Studio keys
+    "gemini-flash-lite-latest",   # ✅ Stable lite, confirmed working via live discovery
+    "gemini-2.0-flash-lite",      # ✅ Stable lightweight alias
+    "gemini-pro-latest",          # ✅ Stable pro alias
     "gemini-2.5-flash",           # ⚡ Latest stable Flash (may need API key access)
     "gemini-2.5-flash-lite",      # ⚡ Lightweight 2.5 (may need API key access)
     "gemini-2.5-pro",             # 🔑 Pro tier (quota restricted)
@@ -362,12 +364,14 @@ class GeminiClient:
             if attempt_model in tried:
                 continue
             tried.add(attempt_model)
-            # Gemini 3 models require thoughtSignature preservation on multi-turn tool calls;
-            # fall back to v1beta REST transport when the installed google-genai SDK lacks it.
+            # Always use v1beta REST when tools are involved — REST preserves thought_signature
+            # across multi-turn tool calls for ALL models (not just gemini-3).
+            # SDK path stores raw_parts as types.Part objects which can't be serialised back
+            # into REST payloads, causing "thought_signature missing" errors on step 2+.
             use_rest = (
                 self._client is None
                 or has_raw_parts
-                or ("gemini-3" in attempt_model.lower() and bool(func_decls) and not sdk_supports_thought_sig)
+                or bool(func_decls)   # <-- force REST whenever tools are active
             )
             try:
                 if not use_rest:

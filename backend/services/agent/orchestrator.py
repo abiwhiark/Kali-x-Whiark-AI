@@ -86,7 +86,16 @@ You serve TWO modes based on the user's intent:
      * fierce_scan        → DNS recon & zone transfer attempt
      * dnsrecon_scan      → Full DNS record enumeration (A, MX, NS, TXT, AXFR)
 
-   EXPLOITATION & POST-EXPLOITATION:
+   EXPLOITATION & POST-EXPLOITATION (RED TEAM):
+     * sqlmap_scan        → SQL injection detection
+     * sqlmap_exploit     → Exploit confirmed SQLi: dump databases, tables, data, OS shell
+     * xss_exploit        → Test & exploit XSS (reflected/stored) using dalfox or curl probes
+     * lfi_exploit        → Test Local File Inclusion (path traversal, PHP filter wrappers)
+     * rce_test           → Test Remote Code Execution via command injection (;id, |whoami, $(cmd))
+     * metasploit         → Run Metasploit exploit modules, auxiliary scanners, post-exploitation
+     * msfvenom_payload   → Generate reverse shell / bind shell payloads in ELF/EXE/PHP/Python
+     * reverse_shell_handler → Start netcat/MSF listener to catch reverse shell connections
+     * brute_force        → Credential brute-force (Hydra/Medusa) for SSH, FTP, HTTP forms, RDP, MySQL
      * hydra_scan         → Online brute-force (SSH, FTP, HTTP, RDP, SMB, etc.)
      * enum4linux_scan    → SMB/Windows user, share & policy enumeration
 
@@ -111,11 +120,18 @@ You serve TWO modes based on the user's intent:
 
    SELECTION GUIDE:
      * Quick recon        → nmap_scan → whatweb_scan → nuclei_scan
-     * SQL injection      → curl_probe → sqlmap_scan  (ONLY these two — no nmap flood)
-     * XSS testing        → curl_probe → nuclei_scan (xss templates)
+     * SQL injection test → curl_probe → sqlmap_scan  (ONLY these two — no nmap flood)
+     * SQL injection exploit → sqlmap_scan → sqlmap_exploit (action=dbs → tables → dump)
+     * XSS testing        → curl_probe → nuclei_scan (xss templates) → xss_exploit
+     * XSS exploitation   → xss_exploit
+     * LFI testing        → lfi_exploit
+     * RCE / cmd inject   → rce_test
+     * Reverse shell      → msfvenom_payload → reverse_shell_handler
+     * Metasploit exploit → metasploit (set module + options)
      * Directory enum     → gobuster_scan → nuclei_scan (exposures)
-     * Brute force        → hydra_scan
+     * Brute force        → brute_force (or hydra_scan)
      * Full web pentest   → nmap_scan → whatweb_scan → gobuster_scan → nuclei_scan → nikto_scan → sslyze_scan
+     * Full exploitation  → sqlmap_exploit / xss_exploit / metasploit / brute_force (based on findings)
      * WordPress site     → nmap_scan → whatweb_scan → wpscan_scan → nuclei_scan
      * Domain recon       → subfinder_scan → amass_scan → dnsrecon_scan → fierce_scan
      * Network host       → nmap_scan → masscan_scan → enum4linux_scan
@@ -123,7 +139,14 @@ You serve TWO modes based on the user's intent:
 
    INTENT MATCHING — match the user's EXACT request, not the broadest pattern:
      - "pentest X check for sql injection"  → SQL injection pattern (curl + sqlmap ONLY)
-     - "pentest X check for XSS"            → XSS pattern (curl + nuclei xss ONLY)
+     - "exploit sql injection on X"        → sqlmap_exploit (dbs → tables → dump)
+     - "pentest X check for XSS"            → XSS pattern (xss_exploit)
+     - "exploit XSS on X"                   → xss_exploit
+     - "test LFI on X"                      → lfi_exploit
+     - "test RCE / command injection on X"  → rce_test
+     - "exploit X with metasploit"          → metasploit
+     - "generate reverse shell payload"     → msfvenom_payload → reverse_shell_handler
+     - "brute force SSH on X"              → brute_force (service=ssh)
      - "pentest X" or "full pentest X"      → Full assessment
      - "quick scan X"                       → Quick recon (nmap + whatweb + nuclei)
      - "find directories on X"              → Directory enum (gobuster ONLY)
@@ -896,7 +919,20 @@ class AgentOrchestrator:
                         return text
                     if last_tool_output is not None:
                         return f"```json\n{json.dumps(last_tool_output, indent=2, default=str)[:3000]}\n```"
-                    return "No response generated."
+                    # Empty response — nudge the model once then return a helpful fallback
+                    if _ == 0:
+                        messages.append({"role": "user", "content": (
+                            "Please respond. If this is a security/pentest request, start by calling "
+                            "the most appropriate tool (sqlmap_scan, nmap_scan, etc.) right now. "
+                            "If it is a question, answer it directly in text."
+                        )})
+                        continue
+                    return (
+                        "⚠️ The AI model returned an empty response. This usually means:\n"
+                        "- The model hit a rate limit or context issue\n"
+                        "- Try rephrasing your request (e.g. 'run sqlmap on <target>' or 'pentest <target>')\n"
+                        "- Or switch models with `/models`"
+                    )
 
                 fc_name = fc.get("name", "")
                 fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}

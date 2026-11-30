@@ -698,7 +698,7 @@ def is_scan_request(text: str, has_target: bool = False) -> bool:
         "who are you", "what can you do", "difference between", "compare",
         "hi", "hello", "hey",
     )
-    if any(t.startswith(q) for q in question_starters) or t in ("test",) or t.startswith("test "):
+    if any(t.startswith(q) for q in question_starters) or t in ("test",):
         return False
 
     has_explicit_sec_tool = any(kw in t for kw in _EXPLICIT_SECURITY_TOOLS)
@@ -735,6 +735,17 @@ def is_scan_request(text: str, has_target: bool = False) -> bool:
     has_target_in_text = has_url_or_ip or bool(domain_tokens) or has_prep_target
 
     if has_explicit_sec_tool and (has_target_in_text or has_target or t.startswith(_EXPLICIT_SECURITY_TOOLS)):
+        return True
+
+    # Red team exploitation verbs always route to assessment pipeline (they need tool access)
+    exploit_verbs = (
+        "exploit", "attack", "hack", "dump database", "dump db", "dump tables",
+        "extract data", "get shell", "reverse shell", "payload", "brute force",
+        "bruteforce", "crack password", "crack credentials", "bypass", "inject",
+        "sql inject", "xss", "lfi", "rfi", "rce", "command inject",
+    )
+    has_exploit_intent = any(v in t for v in exploit_verbs)
+    if has_exploit_intent and (has_target_in_text or has_target):
         return True
 
     # Generic scan/audit/recon verbs only trigger assessment mode when targeting a real host/URL

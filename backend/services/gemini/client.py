@@ -44,7 +44,7 @@ class AIResponse:
         provider: str = "",
         raw_parts: list[dict[str, Any]] | None = None,
     ):
-        self.text = text
+        self.text = text or ""   # always str, never None
         self.function_call = function_call
         self.finish_reason = finish_reason
         self.demo = demo
@@ -64,15 +64,17 @@ class AIResponse:
 
 # ── GEMINI CLIENT ─────────────────────────────────────────────────────
 
-# Working Gemini models (in preference order, newest/best first)
+# Working Gemini models (in preference order: stable free-tier models first, then preview/experimental)
+# gemini-2.0-flash and gemini-2.0-flash-lite work on ALL free AI Studio keys.
+# Preview/experimental models (gemini-3-*, gemini-2.5-*) may not be available on free-tier keys.
 GEMINI_MODELS_FALLBACK = [
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash",           # ✅ Stable, works on free AI Studio keys
+    "gemini-2.0-flash-lite",      # ✅ Stable lightweight, works on free keys
+    "gemini-2.5-flash",           # ⚡ Latest stable Flash (may need API key access)
+    "gemini-2.5-flash-lite",      # ⚡ Lightweight 2.5 (may need API key access)
+    "gemini-2.5-pro",             # 🔑 Pro tier (quota restricted)
+    "gemini-3-flash-preview",     # 🔬 Preview — not available on all keys
+    "gemini-3.1-pro-preview",     # 🔬 Preview — not available on all keys
 ]
 
 
@@ -128,7 +130,7 @@ class GeminiClient:
     def __init__(self, api_key: str = "", model: str = "") -> None:
         settings = get_settings()
         self._api_key = api_key or settings.GEMINI_API_KEY
-        self._model_name = model or settings.GEMINI_MODEL or "gemini-3-flash-preview"
+        self._model_name = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
         self._discovered_models: list[str] | None = None
         self._genai = None
         self._client = None
@@ -326,7 +328,7 @@ class GeminiClient:
                         gemini_role = "user" if role == "user" else "model"
                         sdk_contents.append(types.Content(
                             role=gemini_role,
-                            parts=[types.Part.from_text(text=msg["content"])],
+                            parts=[types.Part.from_text(text=str(msg.get("content") or ""))],
                         ))
 
                 sdk_config = types.GenerateContentConfig(
@@ -1216,7 +1218,7 @@ def create_ai_client(
         if not key or key in ("", "your_key_here"):
             logger.warning("GEMINI_API_KEY not set — falling back to DemoClient.")
             return DemoClient()
-        m = model or settings.GEMINI_MODEL or "gemini-3-flash-preview"
+        m = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
         return GeminiClient(api_key=key, model=m)
     elif p == "ollama":
         host = settings.OLLAMA_HOST or os.environ.get("OLLAMA_HOST", "http://localhost:11434")

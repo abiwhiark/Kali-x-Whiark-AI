@@ -291,15 +291,16 @@ def run_setup_wizard(force: bool = False, **kwargs) -> dict[str, str]:
                 opts = [(m, "(Available on your API key)" if i == 0 else "") for i, m in enumerate(live_models[:6])]
             else:
                 opts = [
-                    ("gemini-3-flash-preview", "(Recommended — Gemini 3 Flash)"),
-                    ("gemini-3.1-pro-preview", "(Gemini 3.1 Pro — complex reasoning)"),
-                    ("gemini-2.5-flash", "(Gemini 2.5 Flash if enabled on your key)"),
-                    ("gemini-2.0-flash", "(Legacy 2.0 Flash)"),
+                    ("gemini-2.0-flash",        "(Recommended — works on all free AI Studio keys)"),
+                    ("gemini-2.0-flash-lite",   "(Lightweight — fastest on free keys)"),
+                    ("gemini-2.5-flash",        "(Gemini 2.5 Flash if enabled on your key)"),
+                    ("gemini-3-flash-preview",  "(Preview — may require special access)"),
+                    ("gemini-3.1-pro-preview",  "(Pro Preview — may require special access)"),
                 ]
             model = _choose_from_list(
                 "Choose Gemini Model:",
                 opts,
-                default_idx=1,
+                default_idx=0,
             )
             env["ACTIVE_PROVIDER"] = "gemini"
             env["GEMINI_API_KEY"] = key

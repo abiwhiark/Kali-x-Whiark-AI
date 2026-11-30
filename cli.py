@@ -179,14 +179,14 @@ def rprint(msg: str) -> None:
 
 # ─── Provider Setup & Model Helpers ───────────────────────────────
 PROVIDERS = {
-    "1": ("gemini",    "Google Gemini",    "GEMINI_API_KEY",    "gemini-3-flash-preview"),
+    "1": ("gemini",    "Google Gemini",    "GEMINI_API_KEY",    "gemini-2.0-flash"),
     "2": ("ollama",    "Local Ollama",     None,                "kali-cyber"),
     "3": ("openai",    "OpenAI GPT",       "OPENAI_API_KEY",    "gpt-4o-mini"),
     "4": ("anthropic", "Anthropic Claude", "ANTHROPIC_API_KEY", "claude-3-5-haiku-20241022"),
 }
 
 _PROVIDER_DEFAULT_MODELS = {
-    "gemini":    "gemini-3-flash-preview",
+    "gemini":    "gemini-2.0-flash",
     "ollama":    "kali-cyber",
     "openai":    "gpt-4o-mini",
     "anthropic": "claude-3-5-haiku-20241022",
@@ -299,7 +299,7 @@ def get_model_name(cfg: dict, orchestrator=None) -> str:
         client_model = getattr(ai_client, "_model", None) or getattr(ai_client, "_model_name", None)
         if client_model:
             return str(client_model)
-    default_m = _PROVIDER_DEFAULT_MODELS.get(p, "gemini-3-flash-preview")
+    default_m = _PROVIDER_DEFAULT_MODELS.get(p, "gemini-2.0-flash")
     env_m = os.environ.get(f"{p.upper()}_MODEL", "")
     return env_m or cfg.get(f"{p}_model") or default_m
 
@@ -319,7 +319,7 @@ def initialize_from_env() -> dict:
             cfg["active"] = "anthropic"
         else:
             cfg["active"] = ""
-    cfg["gemini_model"] = os.environ.get("GEMINI_MODEL", cfg.get("gemini_model", "gemini-3-flash-preview"))
+    cfg["gemini_model"] = os.environ.get("GEMINI_MODEL", cfg.get("gemini_model", "gemini-2.0-flash"))
     cfg["ollama_model"] = os.environ.get("OLLAMA_MODEL", cfg.get("ollama_model", "kali-cyber"))
     cfg["openai_model"] = os.environ.get("OPENAI_MODEL", cfg.get("openai_model", "gpt-4o-mini"))
     cfg["anthropic_model"] = os.environ.get("ANTHROPIC_MODEL", cfg.get("anthropic_model", "claude-3-5-haiku-20241022"))
@@ -983,7 +983,7 @@ def _show_models_menu(cfg: dict, orchestrator) -> None:
 
     rprint("")
     rprint("  [bold cyan]Cloud Providers & Models:[/bold cyan]")
-    rprint("    • Google Gemini:    [white]gemini-3-flash-preview[/white], [white]gemini-3.1-pro-preview[/white], [white]gemini-2.5-flash[/white]")
+    rprint("    • Google Gemini:    [white]gemini-2.0-flash[/white] (recommended), [white]gemini-2.0-flash-lite[/white], [white]gemini-2.5-flash[/white], [white]gemini-3-flash-preview[/white]")
     rprint("    • OpenAI GPT:       [white]gpt-4o-mini[/white], [white]gpt-4o[/white], [white]o3-mini[/white]")
     rprint("    • Anthropic Claude: [white]claude-3-5-haiku-20241022[/white], [white]claude-3-5-sonnet-20241022[/white]")
     rprint("")

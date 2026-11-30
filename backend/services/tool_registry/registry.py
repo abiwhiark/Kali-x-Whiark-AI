@@ -744,24 +744,46 @@ async def _real_sslyze(args: dict[str, Any]) -> dict[str, Any]:
 # ── SQLMap ─────────────────────────────────────────────────────────────────────
 
 async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
-    """Real SQLMap SQL injection scan."""
+    """Real SQLMap SQL injection scan with professional-grade defaults."""
     target = args.get("target", "localhost")
     url = target if target.startswith("http") else f"http://{target}"
     flags = args.get("flags", [])
+    if isinstance(flags, str):
+        flags = flags.split()
     start = time.monotonic()
-    cmd = ["sqlmap", "-u", url, "--batch", "--level=2", "--risk=1",
-           "--output-dir=/tmp/sqlmap_kali_ai", "--forms"] + flags
-    stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=240)
+
+    # Professional pentest defaults: --level=3 covers more injection points,
+    # --risk=2 enables time-based blind, --forms auto-tests HTML forms,
+    # --crawl=2 spiders the site to find injectable endpoints.
+    cmd = [
+        "sqlmap", "-u", url, "--batch",
+        "--level=3", "--risk=2",
+        "--forms", "--crawl=2",
+        "--output-dir=/tmp/sqlmap_kali_ai",
+        "--threads=4",
+        "--random-agent",
+    ] + flags
+    stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=300)
     elapsed = round(time.monotonic() - start, 2)
+
     injectable = []
+    databases = []
     for line in stdout.splitlines():
         lower = line.lower()
-        if "is vulnerable" in lower or "parameter" in lower and "injectable" in lower:
+        if "is vulnerable" in lower or ("parameter" in lower and "injectable" in lower):
             injectable.append(line.strip())
+        if "available databases" in lower or line.strip().startswith("[*]"):
+            databases.append(line.strip())
+
+    # Determine if any real SQLi was found
+    sqli_confirmed = bool(injectable) or "sqlmap identified" in stdout.lower()
+
     return {
         "tool": "sqlmap", "mock": False, "target": target,
+        "sqli_confirmed": sqli_confirmed,
         "injectable_parameters": injectable,
-        "stdout": stdout[:3000], "stderr": stderr[:500],
+        "databases_found": databases[:20],
+        "stdout": stdout[:4000], "stderr": stderr[:500],
         "scan_time": f"{elapsed}s", "exit_code": code,
     }
 

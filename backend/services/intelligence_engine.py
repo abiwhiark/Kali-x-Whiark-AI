@@ -337,8 +337,8 @@ class IntelligentDecisionEngine:
         ],
         # ── Targeted / intent-specific patterns ─────────────────────────────
         "sql_injection": [
-            {"tool": "curl",    "priority": 1, "time": 10,  "prob": 0.99, "outcome": "HTTP probe — confirm target is live & get baseline response", "params": {"flags": "-sIL"}},
-            {"tool": "sqlmap",  "priority": 2, "time": 180, "prob": 0.90, "outcome": "Automated SQL injection detection & exploitation",           "params": {"flags": "--batch --level=3 --risk=2 --dbs"}},
+            {"tool": "curl",    "priority": 1, "time": 10,  "prob": 0.99, "outcome": "HTTP probe — confirm target is live & find forms/params", "params": {"flags": "-sIL"}},
+            {"tool": "sqlmap",  "priority": 2, "time": 300, "prob": 0.90, "outcome": "SQL injection detection, DB enumeration, data extraction",  "params": {"flags": "--batch --level=3 --risk=2 --forms --crawl=2 --dbs --threads=4 --random-agent"}},
         ],
         "xss_testing": [
             {"tool": "curl",     "priority": 1, "time": 10,  "prob": 0.99, "outcome": "HTTP probe — baseline response",                           "params": {"flags": "-sIL"}},

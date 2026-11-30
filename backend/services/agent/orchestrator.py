@@ -354,17 +354,81 @@ class AgentOrchestrator:
                 "(e.g., `df -h`, `du -xh -d 1 / | sort -hr`, `ps aux`, etc.) and report real findings."
             )
         else:
+            obj_lower = objective.lower()
+
+            # ── Detect exploitation intent and give the AI explicit tool guidance ──
+            # This prevents the AI from drifting to generic recon tools when the user
+            # explicitly wants exploitation (dump DBs, brute force, reverse shell, etc.)
+
+            if any(kw in obj_lower for kw in ["dump database", "dump db", "dump tables", "extract database", "enumerate database", "get databases", "list databases", "dump data"]):
+                exploit_guidance = (
+                    "EXPLOITATION TASK — DATABASE DUMP:\n"
+                    "The user wants to dump databases via SQL injection. Follow this sequence:\n"
+                    "1. Call `sqlmap_exploit` with action='dbs' to enumerate all databases.\n"
+                    "2. If databases found, call `sqlmap_exploit` with action='tables' and the database name.\n"
+                    "3. If tables found, call `sqlmap_exploit` with action='dump' to extract the data.\n"
+                    "Do NOT run nmap, curl_probe, gobuster, or other recon tools — go straight to sqlmap_exploit.\n"
+                    "If sqlmap is not installed, tell the user: sudo apt install sqlmap"
+                )
+            elif any(kw in obj_lower for kw in ["exploit sql", "sql inject", "sqli", "test for sql"]):
+                exploit_guidance = (
+                    "SQL INJECTION TASK:\n"
+                    "1. Call `sqlmap_scan` to detect injectable parameters.\n"
+                    "2. If SQLi confirmed, call `sqlmap_exploit` with action='dbs' to enumerate databases.\n"
+                    "3. Continue dumping if requested. Report all injectable parameters with CVSS severity.\n"
+                    "Do NOT run gobuster or unrelated tools unless the user asked for them."
+                )
+            elif any(kw in obj_lower for kw in ["xss", "cross site script", "exploit xss"]):
+                exploit_guidance = (
+                    "XSS EXPLOITATION TASK:\n"
+                    "Call `xss_exploit` directly on the target. Report any reflected/stored XSS payloads found.\n"
+                    "If dalfox is not installed: sudo apt install dalfox"
+                )
+            elif any(kw in obj_lower for kw in ["lfi", "local file inclusion", "path traversal"]):
+                exploit_guidance = (
+                    "LFI EXPLOITATION TASK:\n"
+                    "Call `lfi_exploit` directly. Report any confirmed path traversal or LFI vulnerabilities."
+                )
+            elif any(kw in obj_lower for kw in ["rce", "remote code exec", "command inject", "os command"]):
+                exploit_guidance = (
+                    "RCE / COMMAND INJECTION TASK:\n"
+                    "Call `rce_test` directly. Report any confirmed command injection vulnerabilities."
+                )
+            elif any(kw in obj_lower for kw in ["brute force", "bruteforce", "crack password", "crack credential", "brute-force"]):
+                exploit_guidance = (
+                    "BRUTE FORCE TASK:\n"
+                    "Call `brute_force` directly with the appropriate service (ssh, ftp, http-post-form, rdp, etc.).\n"
+                    "If hydra is not installed: sudo apt install hydra"
+                )
+            elif any(kw in obj_lower for kw in ["reverse shell", "payload", "msfvenom"]):
+                exploit_guidance = (
+                    "PAYLOAD/REVERSE SHELL TASK:\n"
+                    "1. Call `msfvenom_payload` to generate the payload.\n"
+                    "2. Then call `reverse_shell_handler` to start the listener.\n"
+                    "If msfvenom is not installed: sudo apt install metasploit-framework"
+                )
+            elif any(kw in obj_lower for kw in ["metasploit", "msf", "exploit module"]):
+                exploit_guidance = (
+                    "METASPLOIT TASK:\n"
+                    "Call `metasploit` with the appropriate module and options.\n"
+                    "If msfconsole is not installed: sudo apt install metasploit-framework"
+                )
+            else:
+                exploit_guidance = (
+                    "You are an expert penetration tester. Read the user's request carefully and "
+                    "autonomously choose the best tools for exactly what they asked. "
+                    "Do NOT default to running every tool — pick only what matches the user's intent. "
+                    "After each tool, analyze findings, then decide if more tools are needed or if "
+                    "you have enough to write the report. Generate a professional penetration test "
+                    "report at the end with CVSS severity, evidence, and remediation for every finding."
+                )
+
             initial_user_msg = (
                 f"Security Assessment\n"
                 f"User's exact request: {objective}\n"
                 f"Authorized target: {effective_target}\n"
                 f"Target type: {profile.target_type.value}\n\n"
-                "You are an expert penetration tester. Read the user's request carefully and "
-                "autonomously choose the best tools for exactly what they asked. "
-                "Do NOT default to running every tool — pick only what matches the user's intent. "
-                "After each tool, analyze findings, then decide if more tools are needed or if "
-                "you have enough to write the report. Generate a professional penetration test "
-                "report at the end with CVSS severity, evidence, and remediation for every finding."
+                f"{exploit_guidance}"
             )
 
         conversation: list[dict[str, Any]] = [
@@ -642,6 +706,23 @@ class AgentOrchestrator:
                     executed_tools.add(tool_id)
                     if tool_id == "execute_command":
                         executed_commands.add(tool_args.get("command", "").strip())
+
+                    # ── Tool-not-installed detection: stop AI drift ────────────
+                    # If the tool returned an install_hint, inject a clear user message
+                    # so the AI tells the user to install the tool instead of pivoting
+                    # to unrelated tools (curl_probe, gobuster, etc.)
+                    if isinstance(result.output, dict) and result.output.get("install_hint"):
+                        install_hint = result.output["install_hint"]
+                        conversation.append({
+                            "role": "user",
+                            "content": (
+                                f"The tool `{tool_id}` is NOT installed on this system.\n"
+                                f"Install it with: {install_hint}\n\n"
+                                "Do NOT run other tools to work around this. "
+                                "Tell the user exactly which tool is missing and how to install it, "
+                                "then end the assessment."
+                            ),
+                        })
 
                     # ── Update target profile from tool output ─────────────────
                     if tool_id in ("nmap", "nmap_scan") and result.success:

@@ -752,6 +752,19 @@ async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
         flags = flags.split()
     start = time.monotonic()
 
+    # Check if sqlmap is actually installed
+    if not _find_binary("sqlmap"):
+        return {
+            "tool": "sqlmap", "mock": False, "target": target,
+            "sqli_confirmed": False,
+            "injectable_parameters": [],
+            "databases_found": [],
+            "error": "sqlmap is NOT installed on this system.",
+            "install_hint": "Install with: sudo apt update && sudo apt install sqlmap",
+            "stdout": "", "stderr": "sqlmap binary not found on PATH",
+            "scan_time": "0.0s", "exit_code": -1,
+        }
+
     # Professional pentest defaults: --level=3 covers more injection points,
     # --risk=2 enables time-based blind, --forms auto-tests HTML forms,
     # --crawl=2 spiders the site to find injectable endpoints.
@@ -789,14 +802,16 @@ async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock SQLMap for systems without sqlmap installed."""
-    await asyncio.sleep(random.uniform(0.5, 1.5))
+    """Fallback when sqlmap is not installed — returns clear install instruction."""
     target = args.get("target", "unknown")
     return {
         "tool": "sqlmap", "mock": True, "target": target,
-        "injectable_parameters": ["[MOCK] id parameter may be injectable (GET)"],
-        "stdout": "[MOCK] sqlmap not installed — simulated result",
-        "scan_time": "0.9s",
+        "sqli_confirmed": False,
+        "injectable_parameters": [],
+        "error": "sqlmap is NOT installed on this Kali system.",
+        "install_hint": "Install with: sudo apt update && sudo apt install sqlmap",
+        "stdout": "sqlmap not found on PATH — cannot perform SQL injection testing.",
+        "scan_time": "0.0s",
     }
 
 
@@ -823,13 +838,14 @@ async def _real_hydra(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_hydra(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.5, 1.2))
     target = args.get("target", "unknown")
     return {
         "tool": "hydra", "mock": True, "target": target,
         "cracked_credentials": [],
-        "stdout": "[MOCK] hydra not installed — no credentials attempted",
-        "scan_time": "0.8s",
+        "error": "hydra is NOT installed on this system.",
+        "install_hint": "Install with: sudo apt update && sudo apt install hydra",
+        "stdout": "hydra not found on PATH — cannot perform brute force.",
+        "scan_time": "0.0s",
     }
 
 
@@ -1538,7 +1554,10 @@ def create_registry() -> ToolRegistry:
     )
 
     # ── 8. SQLMap ─────────────────────────────────────────────────────────────
-    sqlmap_executor, sqlmap_status = _pick_executor(_real_sqlmap, _mock_sqlmap, "sqlmap")
+    # Always use _real_sqlmap — it self-handles the "not installed" case with
+    # a clear error message and install hint, rather than a misleading mock result.
+    sqlmap_executor = _real_sqlmap
+    sqlmap_status = ToolStatus.AVAILABLE if _find_binary("sqlmap") else ToolStatus.MOCK
     registry.register(
         ToolDefinition(
             id="sqlmap_scan",
@@ -2088,6 +2107,17 @@ async def _real_sqlmap_exploit(args: dict[str, Any]) -> dict[str, Any]:
     if isinstance(flags, str):
         flags = flags.split()
     start = time.monotonic()
+
+    # Hard check: sqlmap must be installed for real exploitation
+    if not _find_binary("sqlmap"):
+        return {
+            "tool": "sqlmap_exploit", "mock": False, "target": target, "action": action,
+            "sqli_confirmed": False, "databases": [], "tables": [], "dumped": [],
+            "error": "sqlmap is NOT installed on this system.",
+            "install_hint": "Install with: sudo apt update && sudo apt install sqlmap",
+            "stdout": "Cannot dump databases — sqlmap binary not found on PATH.",
+            "scan_time": "0.0s", "exit_code": -1,
+        }
 
     base_cmd = [
         "sqlmap", "-u", url, "--batch",

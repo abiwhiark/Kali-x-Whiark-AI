@@ -111,12 +111,22 @@ You serve TWO modes based on the user's intent:
 
    SELECTION GUIDE:
      * Quick recon        → nmap_scan → whatweb_scan → nuclei_scan
+     * SQL injection      → curl_probe → sqlmap_scan  (ONLY these two — no nmap flood)
+     * XSS testing        → curl_probe → nuclei_scan (xss templates)
+     * Directory enum     → gobuster_scan → nuclei_scan (exposures)
+     * Brute force        → hydra_scan
      * Full web pentest   → nmap_scan → whatweb_scan → gobuster_scan → nuclei_scan → nikto_scan → sslyze_scan
      * WordPress site     → nmap_scan → whatweb_scan → wpscan_scan → nuclei_scan
      * Domain recon       → subfinder_scan → amass_scan → dnsrecon_scan → fierce_scan
      * Network host       → nmap_scan → masscan_scan → enum4linux_scan
-     * SQL injection      → curl_probe → sqlmap_scan
      * Brute force        → hydra_scan (with explicit authorization)
+
+   INTENT MATCHING — match the user's EXACT request, not the broadest pattern:
+     - "pentest X check for sql injection"  → SQL injection pattern (curl + sqlmap ONLY)
+     - "pentest X check for XSS"            → XSS pattern (curl + nuclei xss ONLY)
+     - "pentest X" or "full pentest X"      → Full assessment
+     - "quick scan X"                       → Quick recon (nmap + whatweb + nuclei)
+     - "find directories on X"              → Directory enum (gobuster ONLY)
 
    - ALWAYS call tools autonomously — do not ask permission to run each tool, just execute the plan.
    - After each tool, analyze findings, update your assessment, then call the next tool.

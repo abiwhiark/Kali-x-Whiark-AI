@@ -335,6 +335,27 @@ class IntelligentDecisionEngine:
             {"tool": "sslyze",  "priority": 1, "time": 45,  "prob": 0.90, "outcome": "Full SSL/TLS audit",                  "params": {}},
             {"tool": "nmap",    "priority": 2, "time": 60,  "prob": 0.90, "outcome": "SSL-focused nmap scripts",            "params": {"flags": "-sV --script ssl-enum-ciphers,ssl-cert"}},
         ],
+        # ── Targeted / intent-specific patterns ─────────────────────────────
+        "sql_injection": [
+            {"tool": "curl",    "priority": 1, "time": 10,  "prob": 0.99, "outcome": "HTTP probe — confirm target is live & get baseline response", "params": {"flags": "-sIL"}},
+            {"tool": "sqlmap",  "priority": 2, "time": 180, "prob": 0.90, "outcome": "Automated SQL injection detection & exploitation",           "params": {"flags": "--batch --level=3 --risk=2 --dbs"}},
+        ],
+        "xss_testing": [
+            {"tool": "curl",     "priority": 1, "time": 10,  "prob": 0.99, "outcome": "HTTP probe — baseline response",                           "params": {"flags": "-sIL"}},
+            {"tool": "nuclei",   "priority": 2, "time": 120, "prob": 0.90, "outcome": "XSS template scan",                                        "params": {"templates": "xss"}},
+        ],
+        "brute_force": [
+            {"tool": "hydra",   "priority": 1, "time": 120, "prob": 0.85, "outcome": "Credential brute-force attack",                             "params": {}},
+        ],
+        "dir_enum": [
+            {"tool": "gobuster", "priority": 1, "time": 120, "prob": 0.90, "outcome": "Directory & file brute-force discovery",                   "params": {}},
+            {"tool": "nuclei",   "priority": 2, "time": 120, "prob": 0.85, "outcome": "Exposure & misconfiguration templates",                    "params": {"templates": "exposures"}},
+        ],
+        "quick_recon": [
+            {"tool": "nmap",    "priority": 1, "time": 60,  "prob": 0.95, "outcome": "Open ports & services",                                     "params": {"flags": "-sV -sC --open -p 80,443,8080,8443"}},
+            {"tool": "whatweb", "priority": 2, "time": 30,  "prob": 0.90, "outcome": "Technology fingerprinting",                                 "params": {}},
+            {"tool": "nuclei",  "priority": 3, "time": 120, "prob": 0.88, "outcome": "Quick CVE & misconfiguration scan",                         "params": {"templates": "cves"}},
+        ],
     }
 
     # Fallback tool alternatives (when a tool fails/not installed)
@@ -358,31 +379,64 @@ class IntelligentDecisionEngine:
         """
         Classify the user's objective into an attack pattern name.
         Returns one of the ATTACK_PATTERNS keys.
+
+        PRIORITY ORDER:
+          1. Specific-intent patterns (sql, xss, brute-force, dirs, ssl, quick)
+          2. Tech-stack patterns (wordpress, api)
+          3. Scope patterns (domain/subdomain, network host)
+          4. Generic pentest/assessment → full_assessment
+          5. Target-type fallback
         """
         obj = objective.lower()
         tgt = target.lower()
 
-        # Explicit overrides
-        if any(kw in obj for kw in ["full", "complete", "comprehensive", "assess", "pentest", "penetration"]):
-            return "full_assessment"
-        if any(kw in obj for kw in ["wordpress", "wp-admin", "wp-login"]):
-            return "wordpress"
-        if any(kw in obj for kw in ["ssl", "tls", "certificate", "https check"]):
+        # ── 1. Specific attack-type intent (checked FIRST — overrides generic "pentest") ──
+        if any(kw in obj for kw in ["sql injection", "sqli", "sql inject", "sqlmap", "check for sql", "sql vuln"]):
+            return "sql_injection"
+        if any(kw in obj for kw in ["xss", "cross-site scripting", "cross site scripting", "script inject"]):
+            return "xss_testing"
+        if any(kw in obj for kw in ["brute force", "bruteforce", "brute-force", "credential", "password spray", "hydra"]):
+            return "brute_force"
+        if any(kw in obj for kw in ["directory", "dirb", "gobuster", "dirbust", "dir enum", "find directories", "find hidden"]):
+            return "dir_enum"
+        if any(kw in obj for kw in ["ssl", "tls", "certificate", "https check", "sslyze", "cipher"]):
             return "ssl_check"
-        if any(kw in obj for kw in ["api", "graphql", "rest", "endpoint", "swagger"]):
+        if any(kw in obj for kw in ["quick scan", "quick recon", "fast scan", "light scan"]):
+            return "quick_recon"
+
+        # ── 2. Tech-stack specific patterns ──
+        if any(kw in obj for kw in ["wordpress", "wp-admin", "wp-login", "wpscan"]):
+            return "wordpress"
+        if any(kw in obj for kw in ["api", "graphql", "rest", "endpoint", "swagger", "openapi"]):
             return "api_testing"
-        if any(kw in obj for kw in ["subdomain", "domain", "amass", "subfinder", "dns"]):
+
+        # ── 3. Scope patterns ──
+        if any(kw in obj for kw in ["subdomain", "amass", "subfinder", "dns zone", "dnsrecon", "fierce"]):
             return "domain_recon"
-        if any(kw in obj for kw in ["network", "host", "smb", "ssh", "ftp", "ip scan", "cidr"]):
+        if any(kw in obj for kw in ["domain recon", "dns recon", "find subdomains"]):
+            return "domain_recon"
+        if any(kw in obj for kw in ["network", "host", "smb", "ssh scan", "ftp scan", "ip scan", "cidr", "enum4linux"]):
             return "network_recon"
 
-        # Classify from target string
+        # ── 4. Generic full-scope pentest / assessment ──
+        # Only trigger if the user asks for something truly broad with NO specific vuln type
+        if any(kw in obj for kw in ["full", "complete", "comprehensive", "assess", "penetration test",
+                                     "full pentest", "complete pentest", "security audit", "vulnerability assessment"]):
+            return "full_assessment"
+
+        # "pentest" or "scan" alone (without a specific vuln type) → full assessment
+        if any(kw in obj for kw in ["pentest", "ptest"]) and not any(
+            kw in obj for kw in ["sql", "xss", "injection", "brute", "dir", "subdomain"]
+        ):
+            return "full_assessment"
+
+        # ── 5. Target-type fallback ──
         if tgt.startswith(("http://", "https://")) or "/" in tgt:
             return "web_recon"
         if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", tgt):
             return "network_recon"
         if "." in tgt and len(tgt.split(".")) >= 2:
-            return "web_recon"  # domain → assume web
+            return "web_recon"
 
         return "web_recon"
 

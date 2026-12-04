@@ -85,6 +85,35 @@ class _AttackTargetHandler(BaseHTTPRequestHandler):
         pass
 
 
+class _PlainTextHandler(BaseHTTPRequestHandler):
+    """Reflects input as text/plain, where a payload cannot execute."""
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+        value = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("q", [""])[0]
+        payload = f"echo: {value}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def plain_site():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PlainTextHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.fixture(scope="module")
 def attack_site():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _AttackTargetHandler)
@@ -141,6 +170,12 @@ async def test_pipeline_tests_post_form_fields(attack_site):
         if "[POST" in finding["endpoint"] and "username" in finding["endpoint"]
     ]
     assert post_findings, "the crawled POST form was never attacked"
+
+
+async def test_xss_ignores_plain_text_reflection(plain_site):
+    result = await ps.xss_probe(f"{plain_site}/echo?q=1", param="q", timeout=3.0)
+
+    assert result["xss_found"] is False
 
 
 async def test_pipeline_reports_unreachable_target_honestly():

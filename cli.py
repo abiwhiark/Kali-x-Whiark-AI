@@ -980,6 +980,11 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
     from backend.services.attack_pipeline import LiveAttackPipeline, render_report
     from backend.services.python_scanner import clear_scan_cache
 
+    target = (target or "").strip()
+    if target.lower().endswith(" deep"):
+        target = target[: -len(" deep")].strip()
+        deep = True
+
     clear_scan_cache()
 
     def _on_step(event: dict) -> None:

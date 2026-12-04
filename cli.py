@@ -975,11 +975,13 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
     """Split attack arguments into the target, the deep flag and scan options.
 
     Supported: ``attack <target> [deep] [--login user:pass] [--login-path PATH]
-    [--cookie "a=b; c=d"] [--endpoint URL]`` (``--endpoint`` is repeatable).
+    [--cookie "a=b; c=d"] [--endpoint URL] [--tools nmap,nuclei] [--no-tools]``
+    (``--endpoint`` is repeatable).
     """
     import shlex
 
-    opts: dict = {"cookies": {}, "login": "", "login_path": "/login", "endpoints": []}
+    opts: dict = {"cookies": {}, "login": "", "login_path": "/login", "endpoints": [],
+                   "use_tools": True, "scanners": None}
     try:
         tokens = shlex.split(line or "")
     except ValueError:
@@ -993,6 +995,15 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
         key, separator, inline = token.partition("=")
         if token in ("deep", "--deep"):
             deep = True
+        elif token == "--no-tools":
+            opts["use_tools"] = False
+        elif key == "--tools":
+            value = inline if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
+            if not separator:
+                index += 1
+            picked = [item.strip() for item in value.split(",") if item.strip()]
+            if picked:
+                opts["scanners"] = picked
         elif key in ("--cookie", "--login", "--login-path", "--endpoint"):
             value = inline if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
             if not separator:
@@ -1028,7 +1039,8 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
     target, parsed_deep, opts = _parse_attack_line(target or "")
     deep = deep or parsed_deep
     if not target:
-        rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass][/red]")
+        rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass] "
+               "[--tools nmap,nuclei] [--no-tools][/red]")
         return
 
     clear_scan_cache()
@@ -1068,6 +1080,7 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
         result = await LiveAttackPipeline(
             target, on_step=_on_step, deep=deep,
             cookies=jar or None, endpoints=opts["endpoints"],
+            scanners=opts["scanners"], use_external_tools=opts["use_tools"],
         ).run()
     except KeyboardInterrupt:
         rprint("[bold yellow]  Attack interrupted by user.[/bold yellow]")
@@ -1430,6 +1443,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
         ):
             if " " not in user_input:
                 rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass] "
+                       "[--endpoint URL] [--tools nuclei,nikto] [--no-tools] "
                        "[--cookie \"a=b\"] [--endpoint URL][/red]")
                 continue
             raw_args = user_input.split(" ", 1)[1].strip()

@@ -25,6 +25,7 @@ import time
 import urllib.parse
 from typing import Any, Awaitable, Callable
 
+from backend.services import external_scanners as ext
 from backend.services import python_scanner as ps
 
 StepCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -134,6 +135,8 @@ class LiveAttackPipeline:
         port_profile: str = "quick",
         cookies: dict[str, str] | None = None,
         endpoints: list[str] | None = None,
+        scanners: list[str] | None = None,
+        use_external_tools: bool = True,
     ) -> None:
         self.target = (target or "").strip()
         parsed = urllib.parse.urlparse(
@@ -154,6 +157,10 @@ class LiveAttackPipeline:
         # Endpoints the crawler cannot see (SPA APIs, JSON routes) that the
         # operator wants tested anyway.
         self.endpoints = [e.strip() for e in (endpoints or []) if e and e.strip()]
+        # External scanners (nmap, nuclei, nikto, sqlmap, ...): None means
+        # "pick automatically from what is installed", a list means "only these".
+        self.scanners = scanners
+        self.use_external_tools = use_external_tools
         self.findings: list[dict[str, Any]] = []
 
     # ── Plumbing ────────────────────────────────────────────────────────────
@@ -540,6 +547,53 @@ class LiveAttackPipeline:
         )
         return {"points": len(points), "tested": len(selected), "findings": added}
 
+    async def _external(self, profile: dict[str, Any]) -> dict[str, Any]:
+        """Hand the target to the real scanners installed on this machine.
+
+        This is the HexStrike half of the chain: the same tools a human would
+        reach for, run in parallel, with their own output parsed into findings.
+        """
+        empty = {"runs": [], "findings": [], "observations": {}, "status": "skipped"}
+        if not self.use_external_tools:
+            await self._step("scanners", "skipped", "External scanners disabled (--no-tools)")
+            return {**empty, "status": "disabled"}
+
+        planned = (self.scanners if self.scanners is not None
+                   else ext.plan_scanners(profile, deep=self.deep))
+        planned = [s for s in planned if s in ext.SCANNERS]
+        if not planned:
+            await self._step("scanners", "skipped", ext.summarise_plan([]))
+            return empty
+
+        context = ext.build_context(
+            host=self.host,
+            url=profile.get("url") or "",
+            root=profile.get("root") or "",
+            technologies=[t.get("name", "") for t in profile.get("technologies") or []],
+            endpoints=self.endpoints,
+            deep=self.deep,
+        )
+        await self._step("scanners", "running", f"Running {', '.join(planned)} against {self.host}")
+        try:
+            outcome = await ext.run_scan_plan(planned, context)
+        except Exception as exc:  # never lose the rest of the report over one tool
+            await self._step("scanners", "failed", f"Scanner error: {type(exc).__name__}: {exc}")
+            return {**empty, "status": "failed", "error": str(exc)}
+
+        self.findings.extend(outcome.get("findings") or [])
+        ran = [run for run in outcome.get("runs", []) if run.get("status") != "missing"]
+        missing = [run["id"] for run in outcome.get("runs", []) if run.get("status") == "missing"]
+        detail = ", ".join(
+            f"{run['id']}: {len(run.get('findings') or [])} finding(s)" for run in ran
+        ) or "no scanner produced a result"
+        if missing:
+            detail += f" (not installed: {', '.join(missing)})"
+        await self._step(
+            "scanners", "done" if ran else "skipped", detail,
+            scanners=[run["id"] for run in ran],
+        )
+        return outcome
+
     # ── Entry point ─────────────────────────────────────────────────────────
     async def run(self) -> dict[str, Any]:
         started = time.monotonic()
@@ -577,6 +631,8 @@ class LiveAttackPipeline:
 
         fingerprint = {"technologies": [], "headers": {}}
         content = {"discovered": [], "exposed": []}
+        external: dict[str, Any] = {"runs": [], "findings": [], "observations": {},
+                                    "status": "skipped"}
         crawl = {"pages": [], "forms": [], "query_urls": [], "page_count": 0,
                  "form_count": 0, "param_url_count": 0}
         tls: dict[str, Any] | None = None
@@ -589,7 +645,26 @@ class LiveAttackPipeline:
             tls = await self._tls(reach["url"] or "", ports)
             content = await self._content(root)
             crawl = await self._attack_surface(root)
-            injection = await self._injection(crawl)
+            profile = {
+                "http": True,
+                "https": str(reach["url"] or "").startswith("https://"),
+                "url": reach["url"] or "",
+                "root": root,
+                "technologies": fingerprint.get("technologies") or [],
+                "endpoints": self.endpoints,
+            }
+            # The external scanners talk to the same target as the injection
+            # stage, so run both at once instead of stacking their runtime.
+            injection, external = await asyncio.gather(
+                self._injection(crawl),
+                self._external(profile),
+            )
+            extra_tech = (external.get("observations") or {}).get("technologies") or []
+            known = {str(t.get("name", "")).lower() for t in fingerprint.get("technologies") or []}
+            for tech in extra_tech:
+                if str(tech.get("name", "")).lower() not in known:
+                    fingerprint.setdefault("technologies", []).append(tech)
+                    known.add(str(tech.get("name", "")).lower())
         else:
             await self._step("web", "skipped", "Target has no HTTP service, web stages skipped")
 
@@ -619,6 +694,17 @@ class LiveAttackPipeline:
             "forms_found": crawl.get("form_count", 0),
             "parameters_found": crawl.get("param_url_count", 0),
             "injection_points_tested": injection.get("tested", 0),
+            "external_scanners": [
+                {
+                    "id": run["id"],
+                    "status": run.get("status", ""),
+                    "findings": len(run.get("findings") or []),
+                    "duration": run.get("duration", 0.0),
+                    "command": " ".join(run.get("command") or []),
+                    "error": run.get("error", ""),
+                }
+                for run in external.get("runs", [])
+            ],
             "findings": self.findings,
             "severity_counts": severity_counts,
             "finding_count": len(self.findings),
@@ -662,6 +748,16 @@ def render_report(result: dict[str, Any]) -> str:
     lines.append(f"- **Pages crawled:** {result.get('pages_crawled', 0)}  "
                  f"**Forms:** {result.get('forms_found', 0)}  "
                  f"**Injection points tested:** {result.get('injection_points_tested', 0)}")
+    scanners = result.get("external_scanners") or []
+    ran = [run for run in scanners if run.get("status") != "missing"]
+    missing = [run["id"] for run in scanners if run.get("status") == "missing"]
+    if ran:
+        lines.append("- **External scanners:** " + ", ".join(
+            f"{run['id']} ({run.get('status', '?')}, {run.get('findings', 0)} finding(s), "
+            f"{run.get('duration', 0)}s)" for run in ran
+        ))
+    if missing:
+        lines.append(f"- **Scanners not installed:** {', '.join(missing)}")
     lines.append(f"- **Duration:** {result.get('duration', '?')}")
     lines.append("")
 

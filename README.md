@@ -76,11 +76,50 @@ The chain, all over real network traffic:
 7. Active injection tests: SQL injection (error + boolean blind), reflected XSS,
    local file inclusion, OS command injection — against GET parameters **and POST
    form fields**
-8. A Markdown report where every finding carries the request/response evidence that proved it
+8. External scanners (see below) against the same target
+9. A Markdown report where every finding carries the request/response evidence that proved it
 
 If a Kali binary is installed it is still used by the AI tools; this pipeline is the
 part that always works. A finding is only reported when the target's own response
 proves it — an unreachable target reports zero findings and says so.
+
+### Real scanner engines (the useful half of HexStrike AI)
+
+`attack` drives the real scanners the moment they exist on the machine. This is the
+part of [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) worth taking: a tool
+table instead of ad-hoc calls, target-aware selection, parallel execution with a
+per-tool timeout and one lighter retry, and every tool's own stdout parsed into
+findings. Its HTTP server, MCP bridge and payload generators are not used — this is
+a CLI.
+
+```bash
+sudo apt install -y nmap nikto whatweb sqlmap gobuster wpscan
+# nuclei is ProjectDiscovery, not in apt:
+go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+```
+
+| Scanner | When it runs | What you get |
+|---|---|---|
+| `nmap` | also installed | service and version discovery on the open ports |
+| `whatweb` | target answers HTTP | the real technology stack (server, CMS, PHP/jQuery versions) |
+| `nikto` | target answers HTTP | dangerous files, exposed admin panels, server misconfigurations |
+| `nuclei` | target answers HTTP | CVE / exposure / misconfiguration templates (JSONL parsed) |
+| `sqlmap` | `deep`, or when `--endpoint` URLs carry parameters | confirmed SQL injection with technique and payload |
+| `gobuster` | `deep` and a wordlist exists | content discovery |
+| `wpscan` | WordPress detected | core, plugin and theme vulnerabilities |
+| `commix` | `deep` and a parameterised `--endpoint` | confirmed OS command injection |
+
+```bash
+python3 cli.py -o "attack https://target.example deep"
+python3 cli.py -o "attack https://target.example deep --tools nmap,nuclei,sqlmap"
+python3 cli.py -o "attack https://target.example --no-tools"   # dependency-free chain only
+```
+
+A scanner that is not installed is reported as *not installed* in the report, never
+simulated. `--tools` restricts the run to the scanners you name, `--no-tools` turns
+the stage off, and the scanners only ever talk to the target you passed. Inside the
+REPL the `attack` command first asks you to confirm you own the target or have
+written permission, and that confirmation is what authorises any of this traffic.
 
 ---
 

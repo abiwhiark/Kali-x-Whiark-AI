@@ -57,7 +57,8 @@ def test_registry_contains_all_seven_tools(registry):
 
 
 @pytest.mark.asyncio
-async def test_tool_execution_nmap_mock_fallback(mock_only_registry):
+async def test_tool_execution_nmap_fallback_runs_a_real_scan(mock_only_registry):
+    """Without nmap the registry runs a genuine TCP connect scan, not fake data."""
     req = ToolCallRequest(
         tool_id="nmap_scan",
         arguments={"target": "127.0.0.1", "profile": "quick"},
@@ -66,34 +67,37 @@ async def test_tool_execution_nmap_mock_fallback(mock_only_registry):
     result = await mock_only_registry.execute(req)
 
     assert result.success is True
-    assert result.output.get("mock") is True
-    assert result.output.get("engine") == "mock_fallback"
-    assert "ports" in result.output
-    assert result.output["ports"], "mock nmap should report simulated ports"
+    assert result.output.get("mock") is False
+    assert result.output.get("engine") == "python_tcp_connect"
+    assert isinstance(result.output["ports"], list)
+    for port in result.output["ports"]:
+        assert port["state"] == "open"
     assert result.execution_time >= 0.0
 
 
 @pytest.mark.asyncio
-async def test_tool_execution_whatweb_mock_fallback(mock_only_registry):
+async def test_tool_execution_whatweb_reports_unreachable_target(mock_only_registry):
+    """A dead target is reported as a failure instead of a fabricated fingerprint."""
     req = ToolCallRequest(
         tool_id="whatweb_scan",
-        arguments={"target": "localhost"},
-        target="localhost",
+        arguments={"target": "127.0.0.1:1"},
+        target="127.0.0.1:1",
     )
     result = await mock_only_registry.execute(req)
 
-    assert result.success is True
-    assert result.output.get("mock") is True
-    assert "technologies" in result.output
+    assert result.success is False
+    assert result.error
+    assert result.output.get("mock") is False
+    assert result.output.get("technologies") == []
 
 
-def test_pick_executor_uses_mock_when_binary_missing(monkeypatch):
+def test_pick_executor_uses_builtin_engine_when_binary_missing(monkeypatch):
     monkeypatch.setattr(registry_module, "_find_binary", lambda name: None)
 
     executor, status = registry_module._pick_executor(_real_nmap, _mock_nmap, "nmap")
 
     assert executor is _mock_nmap
-    assert status is ToolStatus.MOCK
+    assert status is ToolStatus.BUILTIN
 
 
 def test_pick_executor_uses_real_executor_when_binary_found(monkeypatch):
@@ -106,7 +110,7 @@ def test_pick_executor_uses_real_executor_when_binary_found(monkeypatch):
 
 
 def test_registry_reports_availability_from_binary_detection(mock_only_registry, all_binaries_registry):
-    assert mock_only_registry.get_definition("nmap_scan").status is ToolStatus.MOCK
+    assert mock_only_registry.get_definition("nmap_scan").status is ToolStatus.BUILTIN
     assert all_binaries_registry.get_definition("nmap_scan").status is ToolStatus.AVAILABLE
 
 

@@ -60,6 +60,9 @@ class AssessmentStatus(str, Enum):
 class ToolStatus(str, Enum):
     AVAILABLE = "available"
     UNAVAILABLE = "unavailable"
+    # No external binary on PATH: the built-in Python probe engine runs the
+    # real checks instead of inventing output. Not a mock result.
+    BUILTIN = "builtin"
     MOCK = "mock"
 
 

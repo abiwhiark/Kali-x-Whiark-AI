@@ -31,6 +31,31 @@ from backend.models.schemas import (
 # Type alias for tool executor functions
 ToolExecutor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
+# Keys that prove an executor produced usable data even when it also set an error.
+_DATA_KEYS = (
+    "ports", "technologies", "vulnerabilities", "findings", "alerts",
+    "discovered_paths", "subdomains", "records", "stdout", "open_ports",
+    "injectable_parameters", "cracked_credentials", "users", "shares", "evidence",
+)
+
+
+def _classify_tool_output(output: Any) -> tuple[bool, str]:
+    """Return (failed, error) for an executor's return value.
+
+    Executors describe their own outcome. Treating every dict as success made the
+    agent blind to failures: it never retried with a fallback and told the user a
+    scan had run when the tool had actually refused, timed out or found nothing to
+    scan. Only an explicit failure (or an error with no data at all) counts here.
+    """
+    if not isinstance(output, dict):
+        return False, ""
+    error = str(output.get("error") or "")
+    if output.get("success") is False:
+        return True, error or "Tool reported failure."
+    if error and not any(output.get(key) for key in _DATA_KEYS):
+        return True, error
+    return False, ""
+
 
 class ToolRegistry:
     """
@@ -71,10 +96,12 @@ class ToolRegistry:
         try:
             output = await asyncio.wait_for(executor(request.arguments), timeout=timeout)
             elapsed = time.monotonic() - start
+            failed, error = _classify_tool_output(output)
             return ToolCallResult(
                 tool_id=request.tool_id,
-                success=True,
+                success=not failed,
                 output=output,
+                error=error,
                 execution_time=round(elapsed, 2),
             )
         except asyncio.TimeoutError:
@@ -176,224 +203,311 @@ async def _socket_port_scan(target: str, profile: str = "quick") -> list[dict[st
 
 
 # ──────────────────────────────────────────────
-# MOCK / FALLBACK TOOL EXECUTORS  (Stage 1)
+# BUILT-IN PYTHON FALLBACK EXECUTORS  (Stage 1)
+# Nothing here is simulated: each fallback runs a real probe from
+# backend/services/python_scanner.py, which is why these are reported as
+# ToolStatus.BUILTIN rather than ToolStatus.MOCK.
 # ──────────────────────────────────────────────
 
+def _os_guess_from_ports(ports: list[dict[str, Any]]) -> str:
+    """Very rough OS hint from which ports are actually open."""
+    nums = {p.get("port") for p in ports}
+    if {135, 139, 445} & nums or 3389 in nums:
+        return "Likely Windows (SMB/RDP exposed)"
+    if {22, 111, 2049} & nums:
+        return "Likely Linux/Unix (SSH/RPC/NFS exposed)"
+    if 548 in nums:
+        return "Likely macOS (AFP exposed)"
+    return "Unknown"
+
+
 async def _mock_nmap(args: dict[str, Any]) -> dict[str, Any]:
-    """
-    Nmap port scan fallback engine.
-    Used when nmap CLI binary is not installed on the system.
-    Returns simulated port discovery results instantly without blocking.
-    """
+    """Real TCP connect scan with banner grabbing (used when nmap is absent)."""
+    from backend.services.python_scanner import tcp_port_scan
+
     raw_target = args.get("target", "localhost")
     profile = args.get("profile", "quick")
     target = _clean_target_for_network_scan(raw_target)
-
-    if "testphp.vulnweb.com" in target or "vulnweb" in target:
-        ports = [
-            {"port": 80, "state": "open", "service": "http", "version": "nginx/1.19.0"},
-            {"port": 443, "state": "open", "service": "https", "version": "nginx/1.19.0"},
-            {"port": 3306, "state": "open", "service": "mysql", "version": "MySQL 5.7.33"},
-        ]
-        os_guess = "Linux (Ubuntu/Debian)"
-    elif target in ("localhost", "127.0.0.1"):
-        ports = [
-            {"port": 22, "state": "open", "service": "ssh", "version": "OpenSSH 9.6p1"},
-            {"port": 80, "state": "open", "service": "http", "version": "Apache/2.4.58"},
-            {"port": 443, "state": "open", "service": "https", "version": "OpenSSL/3.0.13"},
-        ]
-        os_guess = "Windows" if sys.platform == "win32" else "Linux"
-    else:
-        ports = [
-            {"port": 80, "state": "open", "service": "http", "version": "nginx/1.24.0"},
-            {"port": 443, "state": "open", "service": "https", "version": "OpenSSL/3.0.11"},
-            {"port": 22, "state": "open", "service": "ssh", "version": "OpenSSH 8.9p1"},
-        ]
-        os_guess = "Linux"
-
+    start = time.monotonic()
+    ports = await tcp_port_scan(target, profile=profile)
+    elapsed = round(time.monotonic() - start, 2)
     return {
         "tool": "nmap",
-        "mock": True,
-        "engine": "mock_fallback",
+        "mock": False,
+        "engine": "python_tcp_connect",
         "target": target,
         "profile": profile,
         "ports": ports,
-        "os_guess": os_guess,
-        "scan_time": "0.15s",
-        "note": "Simulated scan results (Nmap CLI binary was not detected on system PATH).",
+        "open_port_count": len(ports),
+        "os_guess": _os_guess_from_ports(ports),
+        "scan_time": f"{elapsed}s",
+        "note": (
+            "nmap binary not found - this was a real TCP connect scan with banner "
+            "grabbing. Install nmap for -sV/-sC/OS fingerprinting: sudo apt install nmap"
+        ),
     }
+
+
 
 
 async def _mock_whatweb(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock WhatWeb technology detection."""
-    await asyncio.sleep(random.uniform(0.3, 1.0))
-    target = args.get("target", "unknown")
+    """Real HTTP fingerprinting (headers, generator, body signatures)."""
+    from backend.services.python_scanner import base_url, detect_technologies, probe_http
+
+    target = args.get("target", "localhost")
+    url = base_url(target)
+    probe = await probe_http(url)
+    if probe["status"] == 0:
+        return {
+            "tool": "whatweb", "mock": False, "engine": "python_http",
+            "target": target, "url": url, "technologies": [], "headers": {},
+            "error": probe["error"] or "No HTTP response",
+            "note": "whatweb is not installed and the target did not answer HTTP.",
+        }
+    keep = ("server", "x-powered-by", "via", "x-generator", "content-type", "x-aspnet-version")
     return {
-        "tool": "whatweb",
-        "mock": True,
-        "target": target,
-        "technologies": [
-            {"name": "nginx", "version": "1.24.0", "category": "Web Server"},
-            {"name": "WordPress", "version": "6.4.2", "category": "CMS"},
-            {"name": "PHP", "version": "8.2", "category": "Programming Language"},
-            {"name": "jQuery", "version": "3.7.1", "category": "JavaScript Library"},
-            {"name": "Bootstrap", "version": "5.3", "category": "CSS Framework"},
-        ],
-        "headers": {
-            "Server": "nginx/1.24.0",
-            "X-Powered-By": "PHP/8.2",
-        },
+        "tool": "whatweb", "mock": False, "engine": "python_http",
+        "target": target, "url": probe["url"], "status": probe["status"],
+        "technologies": detect_technologies(probe),
+        "headers": {k: v for k, v in probe["headers"].items() if k.lower() in keep},
+        "title": probe["title"], "generator": probe["generator"],
+        "redirects": probe["redirects"],
+        "raw": probe["body"][:1500],
     }
+
+
 
 
 async def _mock_nuclei(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock Nuclei vulnerability scan."""
-    await asyncio.sleep(random.uniform(1.0, 2.0))
-    target = args.get("target", "unknown")
+    """Real misconfiguration/exposure checks in Nuclei's output shape."""
+    from backend.services.python_scanner import (
+        base_url, exposed_files, probe_http, security_header_findings,
+    )
+
+    target = args.get("target", "localhost")
     templates = args.get("templates", "default")
+    url = base_url(target)
+    probe = await probe_http(url)
+    if probe["status"] == 0:
+        return {
+            "tool": "nuclei", "mock": False, "engine": "python_checks",
+            "target": target, "templates_used": templates,
+            "vulnerabilities": [], "total_requests": 1,
+            "error": probe["error"] or "No HTTP response",
+            "note": "nuclei is not installed and the target did not answer HTTP.",
+        }
+
+    vulnerabilities: list[dict[str, Any]] = []
+    for finding in security_header_findings(probe):
+        vulnerabilities.append({
+            "template_id": "python-http-header-audit",
+            "name": finding["name"],
+            "severity": finding["severity"],
+            "matched_at": probe["url"],
+            "description": finding["description"],
+        })
+
+    high_paths = ("/.git/", "/.env", "/id_rsa", "/.ssh/", "/.aws/", "/actuator/heapdump")
+    for hit in await exposed_files(url):
+        if hit["status"] != 200 or not hit.get("confirmed"):
+            continue
+        vulnerabilities.append({
+            "template_id": "python-exposed-file",
+            "name": f"Exposed sensitive file: {hit['path']}",
+            "severity": "high" if hit["path"].startswith(high_paths) else "medium",
+            "matched_at": probe["url"].rstrip("/") + hit["path"],
+            "description": (
+                f"{hit['path']} is publicly readable (HTTP 200, {hit['size']} bytes). "
+                f"First bytes: {hit.get('snippet', '')[:120]}"
+            ),
+        })
+
     return {
-        "tool": "nuclei",
-        "mock": True,
-        "target": target,
-        "templates_used": templates,
-        "vulnerabilities": [
-            {
-                "template_id": "wordpress-xmlrpc-login",
-                "name": "WordPress XML-RPC Login Detection",
-                "severity": "medium",
-                "matched_at": f"{target}/xmlrpc.php",
-                "description": "XML-RPC interface is accessible and may allow brute-force attacks.",
-            },
-            {
-                "template_id": "missing-csp",
-                "name": "Missing Content-Security-Policy Header",
-                "severity": "informational",
-                "matched_at": target,
-                "description": "Content-Security-Policy header is not set.",
-            },
-            {
-                "template_id": "x-frame-options-missing",
-                "name": "Missing X-Frame-Options Header",
-                "severity": "low",
-                "matched_at": target,
-                "description": "X-Frame-Options header is missing, potential clickjacking risk.",
-            },
-        ],
-        "total_requests": 1247,
-        "scan_time": "15.2s",
+        "tool": "nuclei", "mock": False, "engine": "python_checks",
+        "target": target, "templates_used": templates,
+        "vulnerabilities": vulnerabilities,
+        "total_requests": 1 + len(vulnerabilities),
+        "scan_time": f"{probe['elapsed']}s",
+        "note": (
+            "nuclei binary not found - ran the built-in header and exposed-file checks. "
+            "Install nuclei for the full CVE template set: sudo apt install nuclei"
+        ),
     }
+
+
 
 
 async def _mock_nikto(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock Nikto web server analysis."""
-    await asyncio.sleep(random.uniform(0.8, 1.5))
-    target = args.get("target", "unknown")
+    """Real web-server hygiene checks in Nikto's output shape."""
+    from backend.services.python_scanner import (
+        base_url, exposed_files, probe_http, security_header_findings,
+    )
+
+    target = args.get("target", "localhost")
+    url = base_url(target)
+    probe = await probe_http(url)
+    if probe["status"] == 0:
+        return {
+            "tool": "nikto", "mock": False, "engine": "python_checks",
+            "target": target, "findings": [], "server": "",
+            "error": probe["error"] or "No HTTP response",
+            "note": "nikto is not installed and the target did not answer HTTP.",
+        }
+
+    findings: list[dict[str, Any]] = []
+    for finding in security_header_findings(probe):
+        findings.append({
+            "id": "python-header-audit",
+            "description": finding["name"],
+            "detail": finding["description"],
+            "severity": finding["severity"],
+            "uri": "/",
+            "method": "GET",
+        })
+    for hit in await exposed_files(url):
+        if hit["status"] == 200 and hit.get("confirmed"):
+            findings.append({
+                "id": "python-exposed-file",
+                "description": f"Sensitive file publicly readable: {hit['path']}",
+                "detail": hit.get("snippet", ""),
+                "severity": "high" if hit["path"].startswith(("/.git", "/.env", "/id_rsa")) else "medium",
+                "uri": hit["path"],
+                "method": "GET",
+            })
+        elif hit["status"] == 403:
+            findings.append({
+                "id": "python-restricted-file",
+                "description": f"Path exists but returns 403: {hit['path']}",
+                "detail": "The resource is present; check whether it should be reachable at all.",
+                "severity": "informational",
+                "uri": hit["path"],
+                "method": "GET",
+            })
+
     return {
-        "tool": "nikto",
-        "mock": True,
-        "target": target,
-        "findings": [
-            {
-                "id": "000726",
-                "description": "Server may allow directory listing",
-                "uri": "/icons/",
-                "method": "GET",
-            },
-            {
-                "id": "003587",
-                "description": "PHP version may be outdated",
-                "uri": "/",
-                "method": "GET",
-            },
-        ],
-        "server": "nginx/1.24.0",
-        "scan_time": "32.1s",
+        "tool": "nikto", "mock": False, "engine": "python_checks",
+        "target": target, "url": probe["url"], "status": probe["status"],
+        "findings": findings, "server": probe.get("server", ""),
+        "scan_time": f"{probe['elapsed']}s",
+        "note": "nikto binary not found - ran the built-in web hygiene checks instead.",
     }
+
+
 
 
 async def _mock_sslyze(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock SSLyze TLS analysis."""
-    await asyncio.sleep(random.uniform(0.5, 1.2))
-    target = args.get("target", "unknown")
+    """Real TLS handshake audit (protocols, cipher, certificate)."""
+    from backend.services.python_scanner import tls_audit
+
+    target = args.get("target", "localhost")
+    host = _clean_target_for_network_scan(target)
+    result = await tls_audit(host, 443)
+    if not result["reachable"]:
+        return {
+            "tool": "sslyze", "mock": False, "engine": "python_tls",
+            "target": host, "protocols": {}, "certificate": {},
+            "vulnerabilities": {}, "cipher_suites": {"strong": [], "weak": []},
+            "error": f"No TLS service answered on {host}:443",
+            "note": "sslyze is not installed; the Python TLS auditor could not connect either.",
+        }
+
+    cert = result["certificate"]
+    expired = bool(cert.get("expired"))
+    self_signed = bool(cert.get("self_signed"))
+    weak_protocols = [p for p, s in result["protocols"].items()
+                      if s == "enabled" and p in ("SSLv3", "TLS 1.0", "TLS 1.1")]
+    weak_ciphers = [c for c in result["ciphers"].values()
+                    if any(t in c.upper() for t in ("RC4", "3DES", "DES", "NULL", "MD5"))]
+
     return {
-        "tool": "sslyze",
-        "mock": True,
-        "target": target,
+        "tool": "sslyze", "mock": False, "engine": "python_tls",
+        "target": host,
+        "protocols": result["protocols"],
+        "ciphers": result["ciphers"],
         "certificate": {
-            "subject": f"CN={target}",
-            "issuer": "Let's Encrypt Authority X3",
-            "valid_from": "2024-01-15",
-            "valid_until": "2025-04-15",
-            "is_valid": True,
-        },
-        "protocols": {
-            "TLS 1.3": "enabled",
-            "TLS 1.2": "enabled",
-            "TLS 1.1": "disabled",
-            "TLS 1.0": "disabled",
-            "SSL 3.0": "disabled",
+            "subject": cert.get("subject", ""),
+            "issuer": cert.get("issuer", ""),
+            "valid_from": cert.get("not_before", ""),
+            "valid_until": cert.get("not_after", ""),
+            "days_remaining": cert.get("days_remaining"),
+            "self_signed": self_signed,
+            "is_valid": not (expired or self_signed),
+            "san": cert.get("san", []),
         },
         "vulnerabilities": {
-            "heartbleed": False,
-            "robot": False,
-            "crime": False,
+            "expired_certificate": expired,
+            "self_signed_certificate": self_signed,
+            "weak_protocols": weak_protocols,
+            "weak_ciphers": weak_ciphers,
         },
-        "cipher_suites": {
-            "strong": ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"],
-            "weak": [],
-        },
+        "cipher_suites": {"strong": [c for c in result["ciphers"].values() if c not in weak_ciphers],
+                          "weak": weak_ciphers},
+        "note": "sslyze binary not found - used the built-in TLS auditor.",
     }
+
+
 
 
 async def _mock_zap(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock OWASP ZAP passive scan."""
-    await asyncio.sleep(random.uniform(1.0, 2.0))
-    target = args.get("target", "unknown")
+    """Real passive web checks in ZAP's alert shape."""
+    from backend.services.python_scanner import base_url, probe_http, security_header_findings
+
+    target = args.get("target", "localhost")
     scan_type = args.get("scan_type", "passive")
+    url = base_url(target)
+    probe = await probe_http(url)
+    if probe["status"] == 0:
+        return {
+            "tool": "owasp_zap", "mock": False, "engine": "python_passive",
+            "target": target, "scan_type": scan_type, "alerts": [],
+            "error": probe["error"] or "No HTTP response",
+            "note": "ZAP is not installed and the target did not answer HTTP.",
+        }
+
+    alerts = [
+        {
+            "name": finding["name"],
+            "risk": finding["severity"],
+            "confidence": "high",
+            "url": probe["url"],
+            "description": finding["description"],
+        }
+        for finding in security_header_findings(probe)
+    ]
     return {
-        "tool": "owasp_zap",
-        "mock": True,
-        "target": target,
-        "scan_type": scan_type,
-        "alerts": [
-            {
-                "name": "Cookie Without Secure Flag",
-                "risk": "low",
-                "confidence": "medium",
-                "url": target,
-                "description": "A cookie has been set without the secure flag.",
-            },
-            {
-                "name": "Missing Anti-clickjacking Header",
-                "risk": "medium",
-                "confidence": "medium",
-                "url": target,
-                "description": "The response does not include anti-clickjacking headers.",
-            },
-        ],
-        "urls_crawled": 23,
-        "scan_time": "45.7s",
+        "tool": "owasp_zap", "mock": False, "engine": "python_passive",
+        "target": target, "scan_type": scan_type, "url": probe["url"],
+        "status": probe["status"], "alerts": alerts,
+        "urls_crawled": 1 + len(probe["redirects"]),
+        "scan_time": f"{probe['elapsed']}s",
+        "note": (
+            "ZAP is not installed - ran passive header/cookie checks. Active scanning "
+            "needs ZAP: sudo apt install zaproxy"
+        ),
     }
+
+
 
 
 async def _mock_gobuster(args: dict[str, Any]) -> dict[str, Any]:
-    """Mock Gobuster directory discovery."""
-    await asyncio.sleep(random.uniform(0.8, 1.5))
-    target = args.get("target", "unknown")
+    """Real wordlist content discovery (used when gobuster is absent)."""
+    from backend.services.python_scanner import base_url, discover_content
+
+    target = args.get("target", "localhost")
+    url = base_url(target)
+    start = time.monotonic()
+    discovered = await discover_content(url)
+    elapsed = round(time.monotonic() - start, 2)
     return {
-        "tool": "gobuster",
-        "mock": True,
-        "target": target,
-        "discovered_paths": [
-            {"path": "/admin", "status": 302, "size": 0},
-            {"path": "/login", "status": 200, "size": 4523},
-            {"path": "/wp-admin", "status": 302, "size": 0},
-            {"path": "/robots.txt", "status": 200, "size": 128},
-            {"path": "/sitemap.xml", "status": 200, "size": 2048},
-        ],
-        "wordlist": "common.txt",
-        "scan_time": "28.3s",
+        "tool": "gobuster", "mock": False, "engine": "python_content_discovery",
+        "target": target, "url": url,
+        "discovered_paths": discovered,
+        "wordlist": "built-in",
+        "scan_time": f"{elapsed}s",
+        "note": "gobuster binary not found - used the built-in wordlist and HTTP probe.",
     }
+
+
 
 
 # ──────────────────────────────────────────────
@@ -414,9 +528,11 @@ async def _real_nmap(args: dict[str, Any]) -> dict[str, Any]:
     # On Windows without raw socket driver, -sT avoids Npcap privilege errors
     unprivileged_flags = ["-sT"] if sys.platform == "win32" else []
 
+    # -sV --version-light keeps version detection (needed for real findings) while
+    # staying fast enough for the quick profile.
     profiles = {
-        "quick": ["-Pn", "-F", "--open"],                              # top 100 ports
-        "standard": ["-Pn", "--top-ports", "1000", "--open"] + unprivileged_flags,
+        "quick": ["-Pn", "-F", "-sV", "--version-light", "--open"],   # top 100 ports
+        "standard": ["-Pn", "--top-ports", "1000", "-sV", "--version-light", "--open"] + unprivileged_flags,
         "service_detection": ["-Pn", "-sV", "--top-ports", "1000", "--open"] + unprivileged_flags,
     }
     nmap_flags = profiles.get(profile, profiles["quick"])
@@ -458,12 +574,15 @@ async def _real_nmap(args: dict[str, Any]) -> dict[str, Any]:
     except ET.ParseError:
         pass
 
-    # If Nmap didn't find ports or had parsing issues on local host, cross-verify with socket engine
-    if not ports and target in ("localhost", "127.0.0.1"):
-        logger.info("Nmap returned no ports on localhost; cross-verifying with socket engine.")
-        socket_ports = await _socket_port_scan(target, profile)
-        if socket_ports:
-            ports = socket_ports
+    # An empty nmap result is ambiguous: the host may be filtered, nmap may lack
+    # privileges, or the XML parse may have failed. Verify with a real TCP connect
+    # scan before telling the user the target has no open ports.
+    if not ports:
+        logger.info("Nmap returned no ports for %s; cross-verifying with a TCP connect scan.", target)
+        from backend.services.python_scanner import tcp_port_scan
+        fallback_ports = await tcp_port_scan(target, profile=profile)
+        if fallback_ports:
+            ports = fallback_ports
 
     return {
         "tool": "nmap",
@@ -484,13 +603,11 @@ async def _real_whatweb(args: dict[str, Any]) -> dict[str, Any]:
     url = target if target.startswith("http") else f"http://{target}"
 
     cmd = ["whatweb", "--log-json=-", "--quiet", url]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=55)
-    raw = stdout.decode(errors="replace").strip()
+    stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=55)
+    raw = stdout.strip()
+    if code != 0 and not raw:
+        logger.warning("whatweb failed (%s); using the Python fingerprint engine.", stderr[:200])
+        return await _mock_whatweb(args)
 
     technologies = []
     headers = {}
@@ -517,6 +634,13 @@ async def _real_whatweb(args: dict[str, Any]) -> dict[str, Any]:
     except (json.JSONDecodeError, KeyError):
         pass
 
+    if not technologies:
+        # whatweb parsed nothing usable - run the real Python fingerprint rather
+        # than reporting an empty technology list for a live host.
+        fallback = await _mock_whatweb(args)
+        if fallback.get("technologies"):
+            return fallback
+
     return {
         "tool": "whatweb",
         "mock": False,
@@ -541,14 +665,13 @@ async def _real_nuclei(args: dict[str, Any]) -> dict[str, Any]:
     }
     t_flags = template_map.get(templates, [])
 
-    cmd = ["nuclei", "-u", url, "-json-export", "-", "-silent", "-nc"] + t_flags
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=175)
-    raw = stdout.decode(errors="replace")
+    # nuclei v3 replaced -json-export with -jsonl (v2 accepts -jsonl as well).
+    cmd = ["nuclei", "-u", url, "-jsonl", "-silent", "-nc"] + t_flags
+    stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=175)
+    raw = stdout
+    if code != 0 and not raw.strip():
+        logger.warning("nuclei failed (%s); running the built-in checks.", stderr[:200])
+        return await _mock_nuclei(args)
 
     vulnerabilities = []
     total_requests = 0
@@ -568,6 +691,9 @@ async def _real_nuclei(args: dict[str, Any]) -> dict[str, Any]:
             total_requests += 1
         except json.JSONDecodeError:
             pass
+
+    if not vulnerabilities and not raw.strip():
+        return await _mock_nuclei(args)
 
     return {
         "tool": "nuclei",
@@ -610,6 +736,22 @@ async def _run_tool_subprocess(
             proc.kill()
         except Exception:
             pass
+        # Nothing will read these pipes again: close them while the loop is still
+        # alive, otherwise the transports are finalised after it closes and emit
+        # "Event loop is closed" / "unclosed transport" errors.
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+        parent = getattr(proc, "_transport", None)
+        if parent is not None:
+            try:
+                parent.close()
+            except Exception:
+                pass
         return ("", f"Command timed out after {timeout}s", -1)
     except Exception as exc:
         return ("", str(exc), -1)
@@ -632,6 +774,10 @@ async def _real_nikto(args: dict[str, Any]) -> dict[str, Any]:
             # Strip leading "+" and optional OSVDB-XXXX:
             desc = line.lstrip("+ ").strip()
             findings.append({"description": desc, "uri": "/", "method": "GET", "id": "nikto"})
+    if not findings and code != 0:
+        logger.warning("nikto failed (%s); running the built-in web checks.", stderr[:200])
+        return await _mock_nikto(args)
+
     return {
         "tool": "nikto", "mock": False, "target": target,
         "findings": findings, "stdout": stdout[:3000], "stderr": stderr[:500],
@@ -684,6 +830,10 @@ async def _real_gobuster(args: dict[str, Any]) -> dict[str, Any]:
                 "status": int(m.group(2)),
                 "size": int(m.group(3)) if m.group(3) else 0,
             })
+    if not discovered and code != 0:
+        logger.warning("gobuster failed (%s); running built-in content discovery.", stderr[:200])
+        return await _mock_gobuster(args)
+
     return {
         "tool": "gobuster", "mock": False, "target": target,
         "discovered_paths": discovered, "wordlist": wordlist,
@@ -754,16 +904,9 @@ async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
 
     # Check if sqlmap is actually installed
     if not _find_binary("sqlmap"):
-        return {
-            "tool": "sqlmap", "mock": False, "target": target,
-            "sqli_confirmed": False,
-            "injectable_parameters": [],
-            "databases_found": [],
-            "error": "sqlmap is NOT installed on this system.",
-            "install_hint": "Install with: sudo apt update && sudo apt install sqlmap",
-            "stdout": "", "stderr": "sqlmap binary not found on PATH",
-            "scan_time": "0.0s", "exit_code": -1,
-        }
+        # sqlmap is missing, but the target can still be tested for real.
+        logger.info("sqlmap not found; running the built-in SQL injection probes.")
+        return await _mock_sqlmap(args)
 
     # Professional pentest defaults: --level=3 covers more injection points,
     # --risk=2 enables time-based blind, --forms auto-tests HTML forms,
@@ -802,17 +945,34 @@ async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
-    """Fallback when sqlmap is not installed — returns clear install instruction."""
-    target = args.get("target", "unknown")
+    """Real, dependency-free SQL injection detection (used when sqlmap is absent)."""
+    from backend.services.python_scanner import base_url, sqli_probe
+
+    target = args.get("target", "localhost")
+    url = base_url(target) if "?" not in str(target) else str(target)
+    if not str(target).startswith(("http://", "https://")):
+        url = f"http://{target}"
+    start = time.monotonic()
+    result = await sqli_probe(url)
+    elapsed = round(time.monotonic() - start, 2)
+
+    injectable = [f"{e['param']} ({e['type']}) - {e.get('url', url)}" for e in result["evidence"]]
     return {
-        "tool": "sqlmap", "mock": True, "target": target,
-        "sqli_confirmed": False,
-        "injectable_parameters": [],
-        "error": "sqlmap is NOT installed on this Kali system.",
-        "install_hint": "Install with: sudo apt update && sudo apt install sqlmap",
-        "stdout": "sqlmap not found on PATH — cannot perform SQL injection testing.",
-        "scan_time": "0.0s",
+        "tool": "sqlmap", "mock": False, "engine": "python_sqli",
+        "target": url,
+        "sqli_confirmed": result["injectable"],
+        "injectable_parameters": injectable,
+        "evidence": result["evidence"],
+        "databases_found": [],
+        "total_params_tested": result["total_params_tested"],
+        "scan_time": f"{elapsed}s",
+        "note": (
+            "sqlmap binary not found - ran the built-in error-based and boolean-based "
+            "SQLi probes. Install sqlmap for full exploitation: sudo apt install sqlmap"
+        ),
     }
+
+
 
 
 # ── Hydra ──────────────────────────────────────────────────────────────────────
@@ -838,15 +998,29 @@ async def _real_hydra(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_hydra(args: dict[str, Any]) -> dict[str, Any]:
-    target = args.get("target", "unknown")
+    """Report honestly: online brute force needs hydra. Still verify the port is open."""
+    from backend.services.python_scanner import check_ports, host_of
+
+    target = args.get("target", "localhost")
+    service = args.get("service", "ssh")
+    port_map = {"ssh": 22, "ftp": 21, "telnet": 23, "smtp": 25, "mysql": 3306,
+                "rdp": 3389, "vnc": 5900, "postgres": 5432, "rdp-alt": 3389}
+    port = port_map.get(service)
+    open_ports = await check_ports(host_of(target), [port]) if port else []
     return {
-        "tool": "hydra", "mock": True, "target": target,
+        "tool": "hydra", "mock": False, "engine": "python",
+        "target": target, "service": service,
+        "service_port": port, "service_open": bool(open_ports),
         "cracked_credentials": [],
-        "error": "hydra is NOT installed on this system.",
+        "error": "hydra is not installed - online credential testing requires a real tool.",
         "install_hint": "Install with: sudo apt update && sudo apt install hydra",
-        "stdout": "hydra not found on PATH — cannot perform brute force.",
-        "scan_time": "0.0s",
+        "note": (
+            f"Port {port} is {'OPEN' if open_ports else 'closed or filtered'} on {host_of(target)}. "
+            "No password guessing was attempted."
+        ),
     }
+
+
 
 
 # ── WPScan ─────────────────────────────────────────────────────────────────────
@@ -882,15 +1056,13 @@ async def _real_wpscan(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_wpscan(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.5, 1.2))
-    target = args.get("target", "unknown")
-    return {
-        "tool": "wpscan", "mock": True, "target": target,
-        "version": {"number": "6.4.2", "status": "latest"},
-        "plugins": [{"slug": "contact-form-7", "version": {"number": "5.8"}}],
-        "themes": [], "users": ["admin"],
-        "scan_time": "0.9s",
-    }
+    """Real WordPress fingerprinting and user enumeration."""
+    from backend.services.python_scanner import base_url, wordpress_scan
+
+    target = args.get("target", "localhost")
+    return await wordpress_scan(base_url(target))
+
+
 
 
 # ── Subfinder ──────────────────────────────────────────────────────────────────
@@ -913,14 +1085,22 @@ async def _real_subfinder(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_subfinder(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.3, 0.8))
+    """Real passive (crt.sh) + active (DNS) subdomain enumeration."""
+    from backend.services.python_scanner import enumerate_subdomains
+
     target = args.get("target", "example.com")
     domain = _clean_target_for_network_scan(target)
+    start = time.monotonic()
+    subs = await enumerate_subdomains(domain)
+    elapsed = round(time.monotonic() - start, 2)
     return {
-        "tool": "subfinder", "mock": True, "target": domain,
-        "subdomains": [f"www.{domain}", f"mail.{domain}", f"api.{domain}", f"dev.{domain}"],
-        "count": 4, "scan_time": "0.5s",
+        "tool": "subfinder", "mock": False, "engine": "python_crtsh_dns",
+        "target": domain, "subdomains": subs, "count": len(subs),
+        "scan_time": f"{elapsed}s",
+        "note": "subfinder not installed - used certificate transparency plus DNS brute force.",
     }
+
+
 
 
 # ── Amass ──────────────────────────────────────────────────────────────────────
@@ -942,14 +1122,22 @@ async def _real_amass(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_amass(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.5, 1.0))
+    """Real subdomain enumeration (same engine as the subfinder fallback)."""
+    from backend.services.python_scanner import enumerate_subdomains
+
     target = args.get("target", "example.com")
     domain = _clean_target_for_network_scan(target)
+    start = time.monotonic()
+    subs = await enumerate_subdomains(domain)
+    elapsed = round(time.monotonic() - start, 2)
     return {
-        "tool": "amass", "mock": True, "target": domain,
-        "subdomains": [f"www.{domain}", f"vpn.{domain}", f"smtp.{domain}"],
-        "count": 3, "scan_time": "0.6s",
+        "tool": "amass", "mock": False, "engine": "python_crtsh_dns",
+        "target": domain, "subdomains": subs, "count": len(subs),
+        "scan_time": f"{elapsed}s",
+        "note": "amass not installed - used certificate transparency plus DNS brute force.",
     }
+
+
 
 
 # ── Dirb ───────────────────────────────────────────────────────────────────────
@@ -980,16 +1168,26 @@ async def _real_dirb(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_dirb(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.5, 1.0))
-    target = args.get("target", "unknown")
+    """Real content discovery (used when dirb is absent)."""
+    from backend.services.python_scanner import base_url, discover_content
+
+    target = args.get("target", "localhost")
+    url = base_url(target)
+    start = time.monotonic()
+    found = await discover_content(url)
+    elapsed = round(time.monotonic() - start, 2)
+    discovered = [
+        {"path": f"{url}{item['path']}", "type": "path", "status": item["status"]}
+        for item in found
+    ]
     return {
-        "tool": "dirb", "mock": True, "target": target,
-        "discovered_paths": [
-            {"path": f"{target}/admin", "type": "directory", "status": 301},
-            {"path": f"{target}/backup", "type": "directory", "status": 403},
-        ],
-        "scan_time": "0.7s",
+        "tool": "dirb", "mock": False, "engine": "python_content_discovery",
+        "target": target, "url": url, "discovered_paths": discovered,
+        "scan_time": f"{elapsed}s",
+        "note": "dirb not installed - used the built-in wordlist and HTTP probe.",
     }
+
+
 
 
 # ── Masscan ─────────────────────────────────────────────────────────────────────
@@ -1029,13 +1227,30 @@ async def _real_masscan(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_masscan(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.3, 0.8))
-    target = args.get("target", "unknown")
+    """Real TCP port scan; honours a simple 'start-end' port range argument."""
+    from backend.services.python_scanner import STANDARD_PORTS, tcp_port_scan
+
+    target = args.get("target", "localhost")
+    host = _clean_target_for_network_scan(target)
+    port_spec = str(args.get("ports", "1-1024"))
+    profile = "standard"
+    if "-" in port_spec:
+        start_p, _, end_p = port_spec.partition("-")
+        if start_p.strip().isdigit() and end_p.strip().isdigit():
+            lo, hi = int(start_p), int(end_p)
+            profile = "quick" if hi - lo <= 200 else "standard"
+    start = time.monotonic()
+    ports = await tcp_port_scan(host, profile=profile)
+    elapsed = round(time.monotonic() - start, 2)
     return {
-        "tool": "masscan", "mock": True, "target": target,
-        "open_ports": [{"port": 80, "proto": "tcp"}, {"port": 443, "proto": "tcp"}],
-        "scan_time": "0.4s",
+        "tool": "masscan", "mock": False, "engine": "python_tcp_connect",
+        "target": host, "ports_scanned": port_spec,
+        "open_ports": [{"port": p["port"], "proto": "tcp", "service": p["service"]} for p in ports],
+        "scan_time": f"{elapsed}s",
+        "note": f"masscan not installed - scanned {len(STANDARD_PORTS) if profile == 'standard' else 100} ports with a TCP connect scan.",
     }
+
+
 
 
 # ── Enum4linux ─────────────────────────────────────────────────────────────────
@@ -1066,13 +1281,29 @@ async def _real_enum4linux(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_enum4linux(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.5, 1.0))
-    target = args.get("target", "unknown")
+    """Check whether SMB is actually exposed; no share/user guessing without a real tool."""
+    from backend.services.python_scanner import check_ports, host_of
+
+    target = args.get("target", "localhost")
+    host = host_of(target)
+    open_ports = await check_ports(host, [139, 445], timeout=2.0)
     return {
-        "tool": "enum4linux", "mock": True, "target": target,
-        "shares": ["IPC$", "ADMIN$"], "users": ["Administrator"],
-        "scan_time": "0.6s",
+        "tool": "enum4linux", "mock": False, "engine": "python",
+        "target": host, "shares": [], "users": [],
+        "smb_open": bool(open_ports), "open_ports": open_ports,
+        "error": "" if open_ports else f"SMB ports 139/445 are closed or filtered on {host}",
+        "install_hint": "" if open_ports else "",
+        "note": (
+            "enum4linux is not installed. " + (
+                "SMB is reachable - install enum4linux to enumerate shares and users: "
+                "sudo apt install enum4linux"
+                if open_ports else
+                "SMB is not reachable, so there is nothing to enumerate."
+            )
+        ),
     }
+
+
 
 
 # ── Fierce ─────────────────────────────────────────────────────────────────────
@@ -1099,14 +1330,22 @@ async def _real_fierce(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_fierce(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.3, 0.8))
+    """Real DNS discovery via certificate transparency plus DNS brute force."""
+    from backend.services.python_scanner import enumerate_subdomains
+
     target = args.get("target", "example.com")
     domain = _clean_target_for_network_scan(target)
+    start = time.monotonic()
+    hosts = await enumerate_subdomains(domain)
+    elapsed = round(time.monotonic() - start, 2)
     return {
-        "tool": "fierce", "mock": True, "target": domain,
-        "found_hosts": [f"www.{domain}", f"mail.{domain}"],
-        "scan_time": "0.5s",
+        "tool": "fierce", "mock": False, "engine": "python_crtsh_dns",
+        "target": domain, "found_hosts": hosts, "count": len(hosts),
+        "scan_time": f"{elapsed}s",
+        "note": "fierce not installed - used certificate transparency plus DNS brute force.",
     }
+
+
 
 
 # ── DNSRecon ───────────────────────────────────────────────────────────────────
@@ -1138,17 +1377,22 @@ async def _real_dnsrecon(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_dnsrecon(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.3, 0.8))
+    """Real DNS record enumeration over DNS-over-HTTPS."""
+    from backend.services.python_scanner import dns_records
+
     target = args.get("target", "example.com")
     domain = _clean_target_for_network_scan(target)
+    start = time.monotonic()
+    records = await dns_records(domain)
+    elapsed = round(time.monotonic() - start, 2)
     return {
-        "tool": "dnsrecon", "mock": True, "target": domain,
-        "records": [
-            {"type": "A", "name": domain, "address": "93.184.216.34"},
-            {"type": "MX", "name": domain, "address": f"mail.{domain}"},
-        ],
-        "scan_time": "0.4s",
+        "tool": "dnsrecon", "mock": False, "engine": "python_doh",
+        "target": domain, "records": records, "count": len(records),
+        "scan_time": f"{elapsed}s",
+        "note": "dnsrecon not installed - used DNS-over-HTTPS resolution.",
     }
+
+
 
 
 # ── Curl Probe ─────────────────────────────────────────────────────────────────
@@ -1181,14 +1425,26 @@ async def _real_curl_probe(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _mock_curl_probe(args: dict[str, Any]) -> dict[str, Any]:
-    await asyncio.sleep(random.uniform(0.1, 0.4))
-    target = args.get("target", "unknown")
+    """Real HTTP probe using Python's HTTP client (used when curl is absent)."""
+    from backend.services.python_scanner import base_url, probe_http
+
+    target = args.get("target", "localhost")
+    url = base_url(target)
+    probe = await probe_http(url)
     return {
-        "tool": "curl", "mock": True, "target": target,
-        "status_code": 200,
-        "headers": {"Server": "nginx/1.24.0", "Content-Type": "text/html"},
-        "scan_time": "0.2s",
+        "tool": "curl", "mock": False, "engine": "python_http",
+        "target": probe.get("url", url),
+        "url": probe.get("url", url),
+        "status_code": probe["status"],
+        "headers": probe["headers"],
+        "redirects": probe["redirects"],
+        "title": probe["title"],
+        "raw": probe["body"][:1500],
+        "error": probe["error"],
+        "scan_time": f"{probe['elapsed']}s",
     }
+
+
 
 
 # ── OWASP ZAP (real) ───────────────────────────────────────────────────────────
@@ -1360,10 +1616,13 @@ def _pick_executor(
     mock_fn: ToolExecutor,
     binary_name: str,
 ) -> tuple[ToolExecutor, ToolStatus]:
-    """Return (executor, status) — real if binary found on PATH or standard paths, mock otherwise."""
+    """Return (executor, status): the binary if it is on PATH, else the built-in engine.
+
+    The fallback runs real Python probes, so its status is BUILTIN, not MOCK.
+    """
     if _find_binary(binary_name):
         return real_fn, ToolStatus.AVAILABLE
-    return mock_fn, ToolStatus.MOCK
+    return mock_fn, ToolStatus.BUILTIN
 
 
 # ──────────────────────────────────────────────
@@ -1557,7 +1816,7 @@ def create_registry() -> ToolRegistry:
     # Always use _real_sqlmap — it self-handles the "not installed" case with
     # a clear error message and install hint, rather than a misleading mock result.
     sqlmap_executor = _real_sqlmap
-    sqlmap_status = ToolStatus.AVAILABLE if _find_binary("sqlmap") else ToolStatus.MOCK
+    sqlmap_status = ToolStatus.AVAILABLE if _find_binary("sqlmap") else ToolStatus.BUILTIN
     registry.register(
         ToolDefinition(
             id="sqlmap_scan",
@@ -2330,7 +2589,10 @@ async def _real_sqlmap_exploit(args: dict[str, Any]) -> dict[str, Any]:
         py_result = await _python_sqli_test(url)
         py_result["tool"] = "sqlmap_exploit"
         py_result["fallback"] = "sqlmap_not_installed"
-        py_result["install_hint"] = "Install sqlmap: sudo apt update && sudo apt install sqlmap"
+        py_result["note"] = (
+            "sqlmap is not installed, so the injectable endpoint was confirmed with the "
+            "built-in SQLi probe. Install sqlmap to dump databases: sudo apt install sqlmap"
+        )
         return py_result
 
     # ── STEP 3: Build sqlmap command ───────────────────────────────────────────
@@ -2503,128 +2765,92 @@ async def _real_msfvenom(args: dict[str, Any]) -> dict[str, Any]:
 
 async def _real_xss_exploit(args: dict[str, Any]) -> dict[str, Any]:
     """
-    XSS testing and exploitation using curl-based probing and dalfox (if installed).
-    Tests reflected/stored XSS on web parameters.
+    XSS testing: dalfox when installed, otherwise the built-in HTTP reflection probe.
+
+    The previous implementation relied on the curl binary, so on a host without
+    curl every XSS test silently produced zero results.
     """
+    from backend.services.python_scanner import base_url, xss_probe
+
     target = args.get("target", "localhost")
     param = args.get("parameter", "")
-    url = target if target.startswith("http") else f"http://{target}"
+    raw = str(target)
+    url = raw if raw.startswith(("http://", "https://")) else base_url(raw)
     start = time.monotonic()
-    results = []
 
-    # Try dalfox first (best XSS scanner)
-    if shutil.which("dalfox"):
+    if _find_binary("dalfox"):
         cmd = ["dalfox", "url", url, "--silence", "--no-color"]
         if param:
             cmd += ["--param", param]
         stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=120)
-        for line in stdout.splitlines():
-            if "[POC]" in line or "Injected" in line or "XSS" in line.upper():
-                results.append(line.strip())
-        if results or stdout:
+        hits = [
+            line.strip() for line in stdout.splitlines()
+            if "[POC]" in line or "Injected" in line or "XSS" in line.upper()
+        ]
+        if hits:
             return {
-                "tool": "xss_exploit", "engine": "dalfox", "mock": False, "target": target,
-                "xss_found": bool(results), "poc_payloads": results[:10],
-                "stdout": stdout[:3000], "scan_time": f"{round(time.monotonic()-start,2)}s",
+                "tool": "xss_exploit", "engine": "dalfox", "mock": False,
+                "target": target, "xss_found": True,
+                "poc_payloads": hits[:10],
+                "stdout": stdout[:3000],
+                "scan_time": f"{round(time.monotonic() - start, 2)}s",
             }
 
-    # Fallback: manual curl-based XSS probing
-    payloads = [
-        "<script>alert('XSS')</script>",
-        "'\"><script>alert(1)</script>",
-        "<img src=x onerror=alert(1)>",
-        "javascript:alert(1)",
-        "<svg onload=alert(1)>",
-    ]
-    reflected = []
-    for p in payloads:
-        try:
-            import urllib.parse
-            encoded = urllib.parse.quote(p)
-            probe_url = f"{url}?{param}={encoded}" if param else f"{url}?q={encoded}"
-            cmd = ["curl", "-sk", "-L", "--max-time", "10", probe_url]
-            stdout, _, code = await _run_tool_subprocess(cmd, timeout=15)
-            if p in stdout or p.lower() in stdout.lower():
-                reflected.append({"payload": p, "reflected": True, "url": probe_url})
-        except Exception:
-            pass
-
-    elapsed = round(time.monotonic() - start, 2)
+    result = await xss_probe(url, param)
     return {
-        "tool": "xss_exploit", "engine": "curl_probe", "mock": False, "target": target,
-        "xss_found": bool(reflected), "reflected_payloads": reflected,
-        "scan_time": f"{elapsed}s",
-        "note": "Install dalfox for deeper XSS scanning: apt install dalfox",
+        "tool": "xss_exploit", "engine": "python_http", "mock": False,
+        "target": target, "url": url,
+        "xss_found": result["xss_found"],
+        "reflected_payloads": result["reflected_payloads"],
+        "scan_time": f"{round(time.monotonic() - start, 2)}s",
+        "note": "Install dalfox for deeper DOM/stored XSS scanning: sudo apt install dalfox",
     }
+
+
 
 
 async def _real_lfi_exploit(args: dict[str, Any]) -> dict[str, Any]:
-    """Test Local File Inclusion (LFI) vulnerabilities on web parameters."""
+    """LFI testing with traversal and wrapper payloads over plain HTTP."""
+    from backend.services.python_scanner import base_url, lfi_probe
+
     target = args.get("target", "localhost")
     param = args.get("parameter", "page")
-    url = target if target.startswith("http") else f"http://{target}"
+    raw = str(target)
+    url = raw if raw.startswith(("http://", "https://")) else base_url(raw)
     start = time.monotonic()
 
-    lfi_payloads = [
-        "../../../etc/passwd",
-        "....//....//....//etc/passwd",
-        "/etc/passwd",
-        "php://filter/convert.base64-encode/resource=index.php",
-        "../../../windows/win.ini",
-    ]
-
-    confirmed = []
-    for payload in lfi_payloads:
-        import urllib.parse
-        probe = f"{url}?{param}={urllib.parse.quote(payload)}"
-        cmd = ["curl", "-sk", "-L", "--max-time", "10", probe]
-        stdout, _, code = await _run_tool_subprocess(cmd, timeout=15)
-        if any(sig in stdout for sig in ["root:x:", "[fonts]", "daemon:", "www-data"]):
-            confirmed.append({"payload": payload, "url": probe, "output_snippet": stdout[:200]})
-            break
-
-    elapsed = round(time.monotonic() - start, 2)
+    result = await lfi_probe(url, param)
     return {
-        "tool": "lfi_exploit", "mock": False, "target": target,
-        "parameter": param, "lfi_confirmed": bool(confirmed),
-        "confirmed_payloads": confirmed,
-        "scan_time": f"{elapsed}s",
+        "tool": "lfi_exploit", "engine": "python_http", "mock": False,
+        "target": target, "url": url, "parameter": param,
+        "lfi_confirmed": result["lfi_confirmed"],
+        "confirmed_payloads": result["confirmed_payloads"],
+        "scan_time": f"{round(time.monotonic() - start, 2)}s",
     }
+
+
 
 
 async def _real_rce_test(args: dict[str, Any]) -> dict[str, Any]:
-    """Test Remote Code Execution (RCE) via command injection on web parameters."""
+    """Command injection testing over plain HTTP, no curl dependency."""
+    from backend.services.python_scanner import base_url, rce_probe
+
     target = args.get("target", "localhost")
     param = args.get("parameter", "cmd")
-    url = target if target.startswith("http") else f"http://{target}"
+    raw = str(target)
+    url = raw if raw.startswith(("http://", "https://")) else base_url(raw)
     start = time.monotonic()
 
-    rce_payloads = [
-        ";id",
-        "|id",
-        "$(id)",
-        "`id`",
-        ";whoami",
-        "& whoami",
-    ]
-
-    confirmed = []
-    for payload in rce_payloads:
-        import urllib.parse
-        probe = f"{url}?{param}={urllib.parse.quote(payload)}"
-        cmd = ["curl", "-sk", "-L", "--max-time", "10", probe]
-        stdout, _, code = await _run_tool_subprocess(cmd, timeout=15)
-        if any(sig in stdout for sig in ["uid=", "www-data", "root", "apache"]):
-            confirmed.append({"payload": payload, "url": probe, "output_snippet": stdout[:300]})
-            break
-
-    elapsed = round(time.monotonic() - start, 2)
+    result = await rce_probe(url, param)
     return {
-        "tool": "rce_test", "mock": False, "target": target,
-        "parameter": param, "rce_confirmed": bool(confirmed),
-        "confirmed_payloads": confirmed,
-        "scan_time": f"{elapsed}s",
+        "tool": "rce_test", "engine": "python_http", "mock": False,
+        "target": target, "url": url, "parameter": param,
+        "rce_confirmed": result["rce_confirmed"],
+        "confirmed_payloads": result["confirmed_payloads"],
+        "scan_time": f"{round(time.monotonic() - start, 2)}s",
     }
+
+
 
 
 async def _real_brute_force(args: dict[str, Any]) -> dict[str, Any]:

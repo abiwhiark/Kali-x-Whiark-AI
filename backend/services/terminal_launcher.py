@@ -14,6 +14,7 @@ The AI can:
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import os
 import shutil
@@ -30,6 +31,10 @@ logger = logging.getLogger(__name__)
 # Log directory for terminal output captures
 LOG_DIR = Path(tempfile.gettempdir()) / "kali_ai_terminals"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+# Millisecond timestamps alone are not unique: two terminals opened in the same
+# millisecond shared one session id and overwrote each other's log file.
+_SESSION_SEQ = itertools.count(1)
 
 # ── Terminal emulator preference order ──────────────────────────────
 TERMINAL_EMULATORS = [
@@ -154,7 +159,7 @@ def open_terminal(
         )
 
     # Create a unique log file for this session
-    session_id = f"term_{int(time.time() * 1000)}"
+    session_id = f"term_{int(time.time() * 1000)}_{next(_SESSION_SEQ)}"
     log_file = str(LOG_DIR / f"{session_id}.log")
     Path(log_file).touch()
 

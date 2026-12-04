@@ -113,7 +113,7 @@ sudo apt install -y \
   xterm firefox-esr
 ```
 
-> Without these, Kali AI still works but uses mock/simulated results.  
+> Without these, Kali AI falls back to built-in Python probes that still run real TCP, HTTP, TLS and DNS checks — never simulated output.  
 > With them installed, **real live scanning** happens.
 
 ---

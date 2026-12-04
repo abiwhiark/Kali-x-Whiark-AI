@@ -9,6 +9,7 @@ No AI hallucination: real output from the real system.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import platform
 import re
@@ -79,6 +80,25 @@ def _is_safe_command(cmd: str) -> bool:
     return first_token in safe_binaries
 
 
+def _close_pipes(proc: asyncio.subprocess.Process) -> None:
+    """Close the pipe transports of a subprocess that will not be read again.
+
+    asyncio exposes no public close() on a Process, so this reaches for the
+    transport behind each stream (and the subprocess transport that owns them).
+    It must run while the event loop is still alive.
+    """
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
+
+    parent = getattr(proc, "_transport", None)
+    if parent is not None:
+        with contextlib.suppress(Exception):
+            parent.close()
+
+
 async def run_system_command(
     command: str,
     timeout: int = 30,
@@ -108,7 +128,15 @@ async def run_system_command(
                 runtime=round(time.monotonic() - start, 2),
             )
         except asyncio.TimeoutError:
+            # communicate() was cancelled by the timeout, so nothing will read
+            # these pipes again. Close them here, while the loop is alive:
+            # leaving them open produced the unraisable "unclosed transport" /
+            # "Event loop is closed" errors from BaseSubprocessTransport.__del__.
+            # proc.wait() is deliberately not awaited — on Windows it only
+            # resolves once every inherited pipe handle closes, so a surviving
+            # grandchild would stall the caller for its full runtime.
             proc.kill()
+            _close_pipes(proc)
             return SysCommandResult(
                 command=command, stdout="", stderr="",
                 exit_code=-1, success=False,

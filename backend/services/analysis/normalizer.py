@@ -30,8 +30,12 @@ class FindingNormalizer:
                 logger.error("Error normalizing output for %s: %s", tool_id, e)
                 return []
         
-        logger.debug("No custom normalizer for tool %s, returning generic finding if error present", tool_id)
-        return []
+        logger.debug("No custom normalizer for tool %s, using the generic mapper", tool_id)
+        try:
+            return cls._normalize_generic(tool_id, output, target)
+        except Exception as e:
+            logger.error("Error in generic normalization for %s: %s", tool_id, e)
+            return []
 
     # ──────────────────────────────────────────────
     # 1. Nmap Normalization
@@ -737,4 +741,248 @@ class FindingNormalizer:
                     source_tool="dirb_scan",
                     verification_status="verified",
                 ))
+        return findings
+
+    # ──────────────────────────────────────────────
+    # 17. Exploitation results (SQLi / XSS / LFI / RCE)
+    # ──────────────────────────────────────────────
+    @classmethod
+    def _normalize_http_sqli_test(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        """Pure-Python SQLi tester: a confirmed injection is a real, critical finding."""
+        if not output.get("injectable"):
+            return []
+        host = output.get("url") or target
+        params = ", ".join(output.get("confirmed_params") or []) or "unknown"
+        evidence: list[str] = []
+        for item in (output.get("evidence") or [])[:5]:
+            if isinstance(item, dict):
+                evidence.append(
+                    f"param={item.get('param')} "
+                    f"payload={item.get('payload') or item.get('true_payload')} "
+                    f"type={item.get('type', 'unknown')}"
+                )
+            else:
+                evidence.append(str(item)[:200])
+        return [Finding(
+            title="SQL Injection Confirmed",
+            severity=Severity.CRITICAL,
+            confidence=Confidence.CONFIRMED,
+            category="Injection",
+            affected_asset=host,
+            description=(
+                f"Parameter(s) {params} are injectable to SQL. Detection used error-based "
+                "signatures and boolean differential responses from the live target."
+            ),
+            evidence=evidence or [f"Confirmed parameters: {params}"],
+            impact="Full database read/write, authentication bypass and possible OS command execution.",
+            remediation="Use parameterised queries / prepared statements; never concatenate input into SQL.",
+            source_tool="http_sqli_test",
+            verification_status="verified",
+        )]
+
+    @classmethod
+    def _normalize_sqlmap_exploit(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        databases = output.get("databases") or []
+        tables = output.get("tables") or []
+        dumped = output.get("dumped") or []
+        confirmed = bool(
+            output.get("sqli_confirmed") or output.get("injectable") or databases or tables or dumped
+        )
+        if not confirmed:
+            return []
+        host = output.get("url") or target
+        evidence: list[str] = []
+        if databases:
+            evidence.append("Databases: " + ", ".join(str(d) for d in databases[:10]))
+        if tables:
+            evidence.append("Tables: " + ", ".join(str(t) for t in tables[:10]))
+        if dumped:
+            evidence.append(f"Rows extracted: {len(dumped)}")
+        for item in (output.get("evidence") or [])[:3]:
+            evidence.append(str(item)[:200])
+        return [Finding(
+            title=(
+                "SQL Injection Exploited"
+                + (f" — {len(databases)} database(s) enumerated" if databases else "")
+            ),
+            severity=Severity.CRITICAL,
+            confidence=Confidence.CONFIRMED,
+            category="Injection",
+            affected_asset=host,
+            description=(
+                "The SQL injection was exploited successfully and "
+                + ("database contents were reachable." if (databases or tables or dumped)
+                   else "the injection point was confirmed.")
+            ),
+            evidence=evidence or ["sqlmap reported the target as injectable"],
+            impact="Complete database compromise and potential OS-level command execution.",
+            remediation="Parameterise all queries, restrict database privileges, and rotate exposed secrets.",
+            source_tool="sqlmap_exploit",
+            verification_status="verified",
+        )]
+
+    @classmethod
+    def _normalize_xss_exploit(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        if not output.get("xss_found"):
+            return []
+        host = output.get("url") or target
+        payloads = output.get("reflected_payloads") or output.get("poc_payloads") or []
+        evidence: list[str] = []
+        for item in payloads[:5]:
+            if isinstance(item, dict):
+                evidence.append(
+                    f"param={item.get('parameter')} payload={item.get('payload')} url={item.get('url')}"
+                )
+            else:
+                evidence.append(str(item)[:200])
+        params = sorted({
+            str(i.get("parameter")) for i in payloads if isinstance(i, dict) and i.get("parameter")
+        })
+        return [Finding(
+            title="Reflected Cross-Site Scripting (XSS)",
+            severity=Severity.HIGH,
+            confidence=Confidence.CONFIRMED,
+            category="Injection",
+            affected_asset=host,
+            description=(
+                "A script payload was reflected unencoded by the application"
+                + (f" in parameter(s) {', '.join(params)}" if params else "")
+                + ", so it executes in a victim's browser."
+            ),
+            evidence=evidence or ["Payload reflected verbatim in the HTTP response"],
+            impact="Session theft, credential phishing and actions performed as the victim.",
+            remediation="Context-aware output encoding, a strict Content-Security-Policy, and input validation.",
+            source_tool="xss_exploit",
+            verification_status="verified",
+        )]
+
+    @classmethod
+    def _normalize_lfi_exploit(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        if not output.get("lfi_confirmed"):
+            return []
+        host = output.get("url") or target
+        payloads = output.get("confirmed_payloads") or []
+        evidence: list[str] = []
+        for item in payloads[:5]:
+            if isinstance(item, dict):
+                evidence.append(
+                    f"param={item.get('parameter')} payload={item.get('payload')} "
+                    f"output={str(item.get('output_snippet', ''))[:80]}"
+                )
+            else:
+                evidence.append(str(item)[:200])
+        return [Finding(
+            title="Local File Inclusion (LFI)",
+            severity=Severity.HIGH,
+            confidence=Confidence.CONFIRMED,
+            category="Injection",
+            affected_asset=host,
+            description="A path traversal payload returned the contents of a local file.",
+            evidence=evidence or ["Traversal payload returned file contents"],
+            impact="Disclosure of source code and credentials; often escalates to remote code execution.",
+            remediation="Resolve requested paths against an allowlist and never pass user input to the filesystem.",
+            source_tool="lfi_exploit",
+            verification_status="verified",
+        )]
+
+    @classmethod
+    def _normalize_rce_test(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        if not output.get("rce_confirmed"):
+            return []
+        host = output.get("url") or target
+        payloads = output.get("confirmed_payloads") or []
+        evidence: list[str] = []
+        for item in payloads[:5]:
+            if isinstance(item, dict):
+                evidence.append(
+                    f"param={item.get('parameter')} payload={item.get('payload')} "
+                    f"output={str(item.get('output_snippet', ''))[:100]}"
+                )
+            else:
+                evidence.append(str(item)[:200])
+        return [Finding(
+            title="Remote Code Execution (Command Injection)",
+            severity=Severity.CRITICAL,
+            confidence=Confidence.CONFIRMED,
+            category="Injection",
+            affected_asset=host,
+            description="Shell metacharacters in a request parameter were executed by the server.",
+            evidence=evidence or ["Command output observed in the HTTP response"],
+            impact="Full server compromise: data theft, persistence and lateral movement.",
+            remediation="Never pass request data to a shell; use fixed argument lists and strict validation.",
+            source_tool="rce_test",
+            verification_status="verified",
+        )]
+
+    @classmethod
+    def _normalize_brute_force(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        host = output.get("target") or target
+        service = output.get("service", "service")
+        findings: list[Finding] = []
+        for cred in output.get("cracked_credentials") or []:
+            findings.append(Finding(
+                title=f"Weak Credential Found on {str(service).upper()}",
+                severity=Severity.CRITICAL,
+                confidence=Confidence.CONFIRMED,
+                category="Authentication Weakness",
+                affected_asset=host,
+                description=f"Credential guessing succeeded against {service}: {cred}",
+                evidence=[str(cred)[:200]],
+                impact="Account takeover with valid credentials; bypasses most perimeter controls.",
+                remediation="Enforce strong passwords, MFA, rate limiting and account lockout.",
+                source_tool="brute_force",
+                verification_status="verified",
+            ))
+        return findings
+
+    # ──────────────────────────────────────────────
+    # 18. Generic fallback
+    # ──────────────────────────────────────────────
+    @classmethod
+    def _normalize_generic(
+        cls, tool_id: str, output: dict[str, Any], target: str
+    ) -> list[Finding]:
+        """Map an unhandled executor's generic finding lists into Finding objects.
+
+        Without this, tools such as metasploit, wpscan extras or any future
+        executor could return confirmed issues that never appeared in the report.
+        """
+        host = output.get("target") or output.get("url") or target
+        items: list[Any] = []
+        for key in ("findings", "alerts", "vulnerabilities"):
+            value = output.get(key)
+            if isinstance(value, list):
+                items.extend(value)
+        if not items:
+            return []
+
+        sev_map = {
+            "critical": Severity.CRITICAL, "high": Severity.HIGH,
+            "medium": Severity.MEDIUM, "low": Severity.LOW,
+            "informational": Severity.INFORMATIONAL, "info": Severity.INFORMATIONAL,
+        }
+        findings: list[Finding] = []
+        for item in items[:50]:
+            if not isinstance(item, dict):
+                continue
+            description = str(
+                item.get("description") or item.get("name") or item.get("detail") or ""
+            ).strip()
+            if not description:
+                continue
+            title = str(item.get("name") or item.get("title") or description)[:120]
+            raw_sev = str(item.get("severity") or item.get("risk") or "medium").lower()
+            findings.append(Finding(
+                title=title,
+                severity=sev_map.get(raw_sev, Severity.MEDIUM),
+                confidence=Confidence.POTENTIAL,
+                category="Security Observation",
+                affected_asset=str(item.get("uri") or item.get("url") or host),
+                description=description[:1000],
+                evidence=[description[:300]],
+                impact="Identified by the executing tool; review the evidence in the raw output.",
+                remediation="Validate the finding and apply the vendor or configuration guidance.",
+                source_tool=tool_id,
+                verification_status="unverified",
+            ))
         return findings

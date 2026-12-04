@@ -377,16 +377,35 @@ async def run_tool(
                 stdout_buf = stdout_bytes.decode("utf-8", errors="replace")
                 stderr_buf = stderr_bytes.decode("utf-8", errors="replace")
                 exit_code = proc.returncode or 0
-                success = exit_code == 0
+                # Several security tools exit non-zero while still printing valid
+                # findings (nikto, gobuster, wpscan, nmap). Discarding their output
+                # because of the exit code is what made real scans look like failures.
+                success = exit_code == 0 or bool(stdout_buf.strip())
             except asyncio.TimeoutError:
                 proc.kill()
-                await proc.communicate()
-                return ToolResult(
+                # Nothing reads these pipes again; close them while the loop is alive
+                # so the transports are not finalised after it shuts down.
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
+                    if transport is not None:
+                        try:
+                            transport.close()
+                        except Exception:
+                            pass
+                parent = getattr(proc, "_transport", None)
+                if parent is not None:
+                    try:
+                        parent.close()
+                    except Exception:
+                        pass
+                timed_out = ToolResult(
                     tool=tool_id, target=target, success=False,
                     command=cmd, exit_code=-1,
-                    runtime_seconds=time.monotonic() - start,
+                    runtime_seconds=round(time.monotonic() - start, 2),
                     error=f"Tool timed out after {timeout}s.",
                 )
+                _EXECUTION_LOG.append(timed_out.to_dict())
+                return timed_out
         except Exception as exc:
             return ToolResult(
                 tool=tool_id, target=target, success=False,

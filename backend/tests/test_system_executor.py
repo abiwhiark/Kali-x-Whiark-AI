@@ -155,7 +155,9 @@ async def test_execute_command_tool_blocks_destructive_command():
 
     result = await registry.execute(request, timeout=30)
 
-    # The executor returns a structured refusal instead of spawning a process
-    assert result.success is True
+    # The executor returns a structured refusal instead of spawning a process,
+    # and the registry must surface that refusal as a failed tool call.
+    assert result.success is False
     assert result.output["success"] is False
     assert "Refusing" in result.output["error"]
+    assert "Refusing" in result.error

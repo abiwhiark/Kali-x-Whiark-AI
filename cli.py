@@ -524,7 +524,8 @@ def print_tools(registry) -> None:
         for d in registry.get_all_definitions():
             risk_map = {"low": "green", "medium": "yellow", "high": "red", "critical": "bold red"}
             risk_style = risk_map.get(d.risk_level.value, "white")
-            stat_style = "green" if "active" in d.status.value else "yellow"
+            status_value = d.status.value
+            stat_style = {"available": "green", "builtin": "cyan"}.get(status_value, "yellow")
             table.add_row(
                 d.id,
                 d.name,

@@ -265,6 +265,10 @@ class AgentOrchestrator:
         Streams AgentEvents as each step executes.
         """
         self._validator.reset_counters()
+        # One sweep per assessment: nuclei, nikto and the directory scanners
+        # share the responses they collect instead of re-fetching the same paths.
+        from backend.services.python_scanner import clear_scan_cache
+        clear_scan_cache()
         effective_target = extract_effective_target(objective, target)
 
         logger.info(

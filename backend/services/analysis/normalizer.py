@@ -936,7 +936,45 @@ class FindingNormalizer:
         return findings
 
     # ──────────────────────────────────────────────
-    # 18. Generic fallback
+    # 18. Live attack pipeline
+    # ──────────────────────────────────────────────
+    @classmethod
+    def _normalize_auto_attack(cls, output: dict[str, Any], target: str) -> list[Finding]:
+        """Map the live attack pipeline's confirmed findings into Finding objects."""
+        sev_map = {
+            "critical": Severity.CRITICAL, "high": Severity.HIGH,
+            "medium": Severity.MEDIUM, "low": Severity.LOW,
+            "informational": Severity.INFORMATIONAL, "info": Severity.INFORMATIONAL,
+        }
+        conf_map = {
+            "confirmed": Confidence.CONFIRMED,
+            "potential": Confidence.POTENTIAL,
+            "hypothesis": Confidence.HYPOTHESIS,
+        }
+        findings: list[Finding] = []
+        for item in (output.get("findings") or [])[:50]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or item.get("name") or "").strip()
+            if not title:
+                continue
+            confidence = str(item.get("confidence") or "potential").lower()
+            findings.append(Finding(
+                title=title[:200],
+                severity=sev_map.get(str(item.get("severity") or "medium").lower(), Severity.MEDIUM),
+                confidence=conf_map.get(confidence, Confidence.POTENTIAL),
+                category=str(item.get("category") or "Security Observation"),
+                affected_asset=str(item.get("endpoint") or output.get("url") or target),
+                description=str(item.get("description") or title)[:2000],
+                evidence=[str(e)[:300] for e in (item.get("evidence") or [])][:10],
+                remediation=str(item.get("remediation") or ""),
+                source_tool=str(item.get("source_tool") or "auto_attack"),
+                verification_status="verified" if confidence == "confirmed" else "unverified",
+            ))
+        return findings
+
+    # ──────────────────────────────────────────────
+    # 19. Generic fallback
     # ──────────────────────────────────────────────
     @classmethod
     def _normalize_generic(

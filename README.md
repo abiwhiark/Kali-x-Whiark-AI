@@ -51,6 +51,39 @@ python3 cli.py
 
 ---
 
+## ⚔️ Live Attack Mode (`attack <target>`)
+
+One command runs a real attack chain against a live site or host — **no Kali
+binaries required and no API key required**:
+
+```bash
+python3 cli.py                 # then, inside the REPL:
+KaliAI ❯ attack http://demo.testfire.net
+KaliAI ❯ attack 192.168.1.10 deep     # deeper crawl + LFI/RCE on every parameter
+
+# or one-shot
+python3 cli.py -o "attack http://demo.testfire.net"
+```
+
+The chain, all over real network traffic:
+
+1. DNS resolution + HTTP reachability (falls back http ↔ https)
+2. TCP connect port scan with banner grabbing, flagged exposures (Redis, SMB, Docker, databases…)
+3. Technology fingerprint + security header / cookie audit
+4. TLS audit (protocols, weak ciphers, certificate expiry / self-signed)
+5. Directory discovery + sensitive-file checks (`.env`, `.git`, backups, actuators, phpinfo…)
+6. Crawl of pages, links, **HTML forms (GET and POST)** and every parameterised URL
+7. Active injection tests: SQL injection (error + boolean blind), reflected XSS,
+   local file inclusion, OS command injection — against GET parameters **and POST
+   form fields**
+8. A Markdown report where every finding carries the request/response evidence that proved it
+
+If a Kali binary is installed it is still used by the AI tools; this pipeline is the
+part that always works. A finding is only reported when the target's own response
+proves it — an unreachable target reports zero findings and says so.
+
+---
+
 ## ⚠️ Common Errors & Fixes
 
 ### Error: `git pull origin main` → `Your local changes to .env.example would be overwritten by merge`

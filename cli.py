@@ -589,6 +589,7 @@ def print_help() -> None:
             ("",                           ""),
             ("— Autonomous Security Scans —", ""),
             ("scan <target>",              "Full AI-driven security assessment"),
+            ("attack <target>",            "LIVE ATTACK - real port scan + crawl + SQLi/XSS/LFI/RCE (no tools or API key needed)"),
             ("nmap scan on <target>",      "Port & service discovery"),
             ("sqlmap on <URL>",            "SQL injection test"),
             ("brute force ssh on <host>",  "Hydra online password cracker"),
@@ -632,6 +633,7 @@ def print_help() -> None:
         print("    what is sql injection?")
         print("    write a python port scanner")
         print("  Security Scans:")
+        print("    attack <target>   full live attack chain (no tools needed)")
         print("    scan localhost")
         print("    nmap scan")
         print("    check ssl on mysite.com")
@@ -967,6 +969,41 @@ async def run_assessment(orchestrator, objective: str, target: str | None, histo
         rprint("")
         rprint("[bold yellow]  ⚠  Assessment interrupted by user.[/bold yellow]")
         rprint("")
+
+
+async def _run_live_attack(target: str, deep: bool = False) -> None:
+    """Run the real attack chain (recon -> crawl -> injection) and print its findings.
+
+    This path needs no AI provider and no Kali binaries: every stage sends real
+    requests, so it produces evidence even on a clean install.
+    """
+    from backend.services.attack_pipeline import LiveAttackPipeline, render_report
+    from backend.services.python_scanner import clear_scan_cache
+
+    clear_scan_cache()
+
+    def _on_step(event: dict) -> None:
+        status = event.get("status")
+        colour = {"done": "green", "failed": "red", "skipped": "yellow"}.get(status, "cyan")
+        rprint(f"  [bold {colour}]•[/bold {colour}] [cyan]{event['stage']:<12}[/cyan] {event['detail']}")
+
+    mode = "deep" if deep else "fast"
+    rprint("")
+    rprint(f"  [bold red]LIVE ATTACK[/bold red] -> [cyan]{target}[/cyan]  [dim]({mode} mode, real traffic)[/dim]")
+    rprint("")
+    try:
+        result = await LiveAttackPipeline(target, on_step=_on_step, deep=deep).run()
+    except KeyboardInterrupt:
+        rprint("[bold yellow]  Attack interrupted by user.[/bold yellow]")
+        rprint("")
+        return
+    except Exception as exc:
+        rprint(f"  [bold red]Attack failed:[/bold red] {type(exc).__name__}: {exc}")
+        rprint("")
+        return
+
+    rprint("")
+    _render_report(render_report(result))
 
 
 def _show_models_menu(cfg: dict, orchestrator) -> None:
@@ -1312,6 +1349,26 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 rprint("[dim]  No target set. Use: target <hostname or IP>[/dim]")
             continue
 
+        elif lower in ("attack", "/attack", "autoattack", "/autoattack") or lower.startswith(
+            ("attack ", "/attack ", "autoattack ", "/autoattack ")
+        ):
+            if " " not in user_input:
+                rprint("[red]  Usage: attack <URL or host> [deep][/red]")
+                continue
+            attack_target = user_input.split(" ", 1)[1].strip()
+            if not attack_target:
+                rprint("[red]  Usage: attack <URL or host> [deep][/red]")
+                continue
+            deep = attack_target.lower().endswith(" deep")
+            if deep:
+                attack_target = attack_target[: -len(" deep")].strip()
+            persistent_target = attack_target
+            orchestrator.authorize_target(attack_target)
+            from backend.services.security.consent_gate import get_consent_gate
+            get_consent_gate().grant_consent(attack_target, acknowledgement="attack command")
+            await _run_live_attack(attack_target, deep=deep)
+            continue
+
         # ── AI Provider & Model Switching ───────────────────────────
         elif lower in ("setkey", "set key", "apikey", "set api key", "changekey",
                        "setup", "provider", "providers", "/providers", "switch provider", "gemini", "key"):
@@ -1476,10 +1533,16 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 if extracted and extracted != "localhost":
                     scan_target = extracted
 
-            if HAS_RICH:
-                with console.status("[bold cyan]  Engaging security tool pipeline...[/bold cyan]", spinner="dots"):
-                    await asyncio.sleep(0.3)
-            await run_assessment(orchestrator, objective=user_input, target=scan_target, history=chat_history)
+            if orchestrator.is_demo_mode:
+                # With no provider configured the LLM cannot drive tools, but the
+                # attack pipeline still talks to the target. Run it for real.
+                rprint("  [yellow]No AI provider configured - running the live attack pipeline directly.[/yellow]")
+                await _run_live_attack(scan_target or "localhost")
+            else:
+                if HAS_RICH:
+                    with console.status("[bold cyan]  Engaging security tool pipeline...[/bold cyan]", spinner="dots"):
+                        await asyncio.sleep(0.3)
+                await run_assessment(orchestrator, objective=user_input, target=scan_target, history=chat_history)
 
         else:
             # Conversational Chat (with execute_command & terminal tools enabled)
@@ -1497,6 +1560,7 @@ async def main() -> None:
               python cli.py -o "nmap scan" -t localhost        # One-shot scan
               python cli.py -o "what is sql injection"         # One-shot chat
               python cli.py -o "full assessment" -t 192.168.1.1
+              python cli.py -o "attack http://demo.testfire.net"   # live attack chain
               python cli.py --no-color
         """)
     )
@@ -1509,6 +1573,14 @@ async def main() -> None:
     global HAS_RICH
     if args.no_color:
         HAS_RICH = False
+
+    # Windows consoles default to cp1252, which cannot encode the ASCII banner or
+    # report typography (and crashes whenever output is redirected).
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     # Load / initialize config
     cfg = initialize_from_env()
@@ -1551,7 +1623,10 @@ async def main() -> None:
     # One-shot mode
     if args.objective:
         print_banner(orchestrator.is_demo_mode, provider, get_model_name(cfg, orchestrator))
-        if is_scan_request(args.objective, has_target=bool(args.target)):
+        _one_shot = args.objective.strip()
+        if _one_shot.lower().startswith(("attack ", "/attack ", "autoattack ")):
+            await _run_live_attack(_one_shot.split(" ", 1)[1].strip() or (args.target or "localhost"))
+        elif is_scan_request(args.objective, has_target=bool(args.target)):
             await run_assessment(orchestrator, objective=args.objective, target=args.target)
         else:
             await run_chat(orchestrator, message=args.objective, history=[])

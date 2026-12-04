@@ -260,8 +260,9 @@ def _http_once(
     headers: dict[str, str],
     timeout: float,
     body_limit: int,
+    data: bytes | None = None,
 ) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers=headers, method=method)
+    req = urllib.request.Request(url, headers=headers, method=method, data=data)
     started = time.monotonic()
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
@@ -309,6 +310,7 @@ def _http_blocking(
     timeout: float,
     max_redirects: int,
     body_limit: int,
+    data: bytes | None = None,
 ) -> dict[str, Any]:
     headers = {
         "User-Agent": USER_AGENT,
@@ -322,7 +324,7 @@ def _http_blocking(
     current = url
     chain: list[dict[str, Any]] = []
     for _hop in range(max_redirects + 1):
-        result = _http_once(current, method, headers, timeout, body_limit)
+        result = _http_once(current, method, headers, timeout, body_limit, data)
         status = result["status"]
         location = ""
         for key, value in result["headers"].items():
@@ -334,6 +336,7 @@ def _http_blocking(
             chain.append({"from": current, "status": status, "to": nxt})
             current = nxt
             method = "GET"
+            data = None
             continue
         result["redirects"] = chain
         result["final_url"] = current
@@ -353,10 +356,23 @@ async def http_request(
     timeout: float = 8.0,
     max_redirects: int = 5,
     body_limit: int = MAX_BODY,
+    data: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Perform one HTTP request (blocking work in a worker thread)."""
+    """Perform one HTTP request (blocking work in a worker thread).
+
+    ``data`` submits the request as an application/x-www-form-urlencoded POST,
+    which is how login and search forms are tested during an attack run.
+    """
+    body: bytes | None = None
+    extra: dict[str, str] = {}
+    if data is not None:
+        body = urllib.parse.urlencode(data).encode()
+        extra["Content-Type"] = "application/x-www-form-urlencoded"
+        method = "POST"
+    if headers:
+        extra.update(headers)
     return await asyncio.to_thread(
-        _http_blocking, url, method, headers, timeout, max_redirects, body_limit
+        _http_blocking, url, method, extra, timeout, max_redirects, body_limit, body
     )
 
 
@@ -1135,16 +1151,42 @@ def _params_of(url: str) -> list[str]:
     return [k for k, _ in urllib.parse.parse_qsl(urllib.parse.urlparse(url).query)]
 
 
-async def sqli_probe(url: str, timeout: float = 8.0) -> dict[str, Any]:
-    """Error-based and boolean-based SQL injection detection on URL parameters."""
+async def _inject_request(
+    url: str,
+    param: str,
+    value: str,
+    method: str = "GET",
+    form: dict[str, str] | None = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Send one payload through the parameter, as a GET query or a form POST."""
+    if method.upper() == "POST":
+        fields = dict(form or {})
+        fields[param] = value
+        return await http_request(url, data=fields, timeout=timeout)
+    return await http_request(_with_param(url, param, value), timeout=timeout)
+
+
+async def sqli_probe(
+    url: str,
+    timeout: float = 8.0,
+    method: str = "GET",
+    form: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Error-based and boolean-based SQL injection detection on a URL or form."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
-    params = _params_of(url)
+    is_post = method.upper() == "POST"
+    params = list(form or {}) if is_post else _params_of(url)
     if not params:
         return {"injectable": False, "url": url, "confirmed_params": [], "evidence": [],
                 "total_params_tested": 0, "error": "No query parameters to test"}
 
-    baseline = await http_request(url, timeout=timeout)
+    baseline = (
+        await http_request(url, data=form or {}, timeout=timeout)
+        if is_post
+        else await http_request(url, timeout=timeout)
+    )
     base_len = baseline["body_len"]
 
     error_payloads = ["'", '"', "')", "';", "1'", "1\"", "' OR '1'='1"]
@@ -1160,23 +1202,24 @@ async def sqli_probe(url: str, timeout: float = 8.0) -> dict[str, Any]:
 
     for param in params:
         for payload in error_payloads:
-            probe_url = _with_param(url, param, payload)
-            res = await http_request(probe_url, timeout=timeout)
+            probe_url = url if is_post else _with_param(url, param, payload)
+            res = await _inject_request(url, param, payload, method, form, timeout)
             low = res["body"].lower()
             hit = next((sig for sig in _ERROR_SIGNATURES if sig in low), None)
             if hit:
                 confirmed.append(param)
                 evidence.append({
                     "param": param, "payload": payload, "type": "error-based",
-                    "signature": hit, "url": probe_url, "status": res["status"],
+                    "signature": hit, "url": probe_url, "method": method.upper(),
+                    "status": res["status"],
                 })
                 break
         if param in confirmed:
             continue
 
         for true_payload, false_payload in boolean_pairs:
-            t_res = await http_request(_with_param(url, param, true_payload), timeout=timeout)
-            f_res = await http_request(_with_param(url, param, false_payload), timeout=timeout)
+            t_res = await _inject_request(url, param, true_payload, method, form, timeout)
+            f_res = await _inject_request(url, param, false_payload, method, form, timeout)
             if t_res["status"] == 0 or f_res["status"] == 0:
                 continue
             delta = abs(t_res["body_len"] - f_res["body_len"])
@@ -1184,10 +1227,10 @@ async def sqli_probe(url: str, timeout: float = 8.0) -> dict[str, Any]:
             if delta > 50 and baseline_delta < delta:
                 confirmed.append(param)
                 evidence.append({
-                    "param": param, "type": "boolean-blind",
+                    "param": param, "type": "boolean-blind", "method": method.upper(),
                     "true_payload": true_payload, "false_payload": false_payload,
                     "true_len": t_res["body_len"], "false_len": f_res["body_len"],
-                    "url": _with_param(url, param, true_payload),
+                    "url": url if is_post else _with_param(url, param, true_payload),
                 })
                 break
 
@@ -1210,25 +1253,36 @@ XSS_PAYLOADS: list[str] = [
 ]
 
 
-async def xss_probe(url: str, param: str = "", timeout: float = 8.0) -> dict[str, Any]:
+async def xss_probe(
+    url: str,
+    param: str = "",
+    timeout: float = 8.0,
+    method: str = "GET",
+    form: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Reflected XSS detection: inject payloads and look for unencoded reflection."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
-    params = [param] if param else _params_of(url)
+    is_post = method.upper() == "POST"
+    if is_post:
+        params = [param] if param else list(form or {})
+    else:
+        params = [param] if param else _params_of(url)
     if not params:
         params = ["q"]
 
     reflected: list[dict[str, Any]] = []
     for name in params:
         for payload in XSS_PAYLOADS:
-            probe_url = _with_param(url, name, payload)
-            res = await http_request(probe_url, timeout=timeout)
+            probe_url = url if is_post else _with_param(url, name, payload)
+            res = await _inject_request(url, name, payload, method, form, timeout)
             body = res["body"]
             if payload in body or payload.replace('"', "&quot;") == body:
                 # Require the executable form to survive verbatim.
                 reflected.append({
                     "parameter": name, "payload": payload, "url": probe_url,
-                    "status": res["status"], "context": _reflection_context(body, payload),
+                    "method": method.upper(), "status": res["status"],
+                    "context": _reflection_context(body, payload),
                 })
                 break
 
@@ -1260,25 +1314,36 @@ LFI_PAYLOADS: list[str] = [
 _LFI_SIGNATURES = ("root:x:0:0", "root:*:0:0", "daemon:/usr/sbin", "[fonts]", "[extensions]", "HTTP_USER_AGENT=")
 
 
-async def lfi_probe(url: str, param: str = "page", timeout: float = 8.0) -> dict[str, Any]:
+async def lfi_probe(
+    url: str,
+    param: str = "page",
+    timeout: float = 8.0,
+    method: str = "GET",
+    form: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Local File Inclusion detection using traversal and wrapper payloads."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
-    params = [param] if param else _params_of(url)
+    is_post = method.upper() == "POST"
+    if is_post:
+        params = [param] if param else list(form or {})
+    else:
+        params = [param] if param else _params_of(url)
     if not params:
         params = ["page", "file", "path", "include", "view", "template"]
 
     confirmed: list[dict[str, Any]] = []
     for name in params:
         for payload in LFI_PAYLOADS:
-            probe_url = _with_param(url, name, payload)
-            res = await http_request(probe_url, timeout=timeout)
+            probe_url = url if is_post else _with_param(url, name, payload)
+            res = await _inject_request(url, name, payload, method, form, timeout)
             body = res["body"]
             sig = next((s for s in _LFI_SIGNATURES if s in body), None)
             if sig:
                 confirmed.append({
                     "parameter": name, "payload": payload, "url": probe_url,
-                    "signature": sig, "output_snippet": body[:300],
+                    "method": method.upper(), "signature": sig,
+                    "output_snippet": body[:300],
                 })
                 break
         if confirmed:
@@ -1299,25 +1364,36 @@ _RCE_SIGNATURES = (
 )
 
 
-async def rce_probe(url: str, param: str = "cmd", timeout: float = 8.0) -> dict[str, Any]:
+async def rce_probe(
+    url: str,
+    param: str = "cmd",
+    timeout: float = 8.0,
+    method: str = "GET",
+    form: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Command injection detection: inject shell metacharacters and look for command output."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
-    params = [param] if param else _params_of(url)
+    is_post = method.upper() == "POST"
+    if is_post:
+        params = [param] if param else list(form or {})
+    else:
+        params = [param] if param else _params_of(url)
     if not params:
         params = ["cmd", "exec", "command", "ping", "host", "ip"]
 
     confirmed: list[dict[str, Any]] = []
     for name in params:
         for payload in RCE_PAYLOADS:
-            probe_url = _with_param(url, name, payload)
-            res = await http_request(probe_url, timeout=timeout)
+            probe_url = url if is_post else _with_param(url, name, payload)
+            res = await _inject_request(url, name, payload, method, form, timeout)
             body = res["body"]
             matched = next((rx.pattern for rx in _RCE_SIGNATURES if rx.search(body)), None)
             if matched and payload not in body:
                 confirmed.append({
                     "parameter": name, "payload": payload, "url": probe_url,
-                    "signature": matched, "output_snippet": body[:300],
+                    "method": method.upper(), "signature": matched,
+                    "output_snippet": body[:300],
                 })
                 break
         if confirmed:
@@ -1415,3 +1491,162 @@ def _axfr_query(domain: str) -> bytes:
     qname = b"".join(bytes([len(p)]) + p.encode() for p in domain.split(".") if p) + b"\x00"
     # QTYPE=252 (AXFR), QCLASS=1 (IN)
     return header + qname + struct.pack(">HH", 252, 1)
+
+
+# ── Crawler (real attack-surface discovery) ────────────────────────────────
+
+_SKIP_EXTENSIONS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".bmp", ".tif",
+    ".mp4", ".webm", ".mp3", ".wav", ".avi", ".mov", ".pdf", ".zip", ".gz",
+    ".tgz", ".tar", ".rar", ".7z", ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".css", ".map", ".exe", ".msi", ".dmg", ".apk", ".iso",
+)
+_SKIP_PREFIXES = ("mailto:", "javascript:", "tel:", "data:", "ftp:", "file:", "#")
+_ANCHOR_RE = re.compile(r"""<a\b[^>]*?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
+_FORM_RE = re.compile(r"<form\b([^>]*)>(.*?)</form>", re.I | re.S)
+_FIELD_RE = re.compile(r"<(input|textarea|select)\b([^>]*)>", re.I | re.S)
+_ATTR_RE = re.compile(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+
+
+def _attrs(raw: str) -> dict[str, str]:
+    """Parse tag attributes into a lowercase-keyed dict."""
+    out: dict[str, str] = {}
+    for match in _ATTR_RE.finditer(raw or ""):
+        value = match.group(2)
+        if value is None:
+            value = match.group(3)
+        if value is None:
+            value = match.group(4) or ""
+        out[match.group(1).lower()] = value
+    return out
+
+
+def parse_forms(body: str, page_url: str) -> list[dict[str, Any]]:
+    """Extract the real forms on a page: where they submit, how, and their fields."""
+    forms: list[dict[str, Any]] = []
+    for match in _FORM_RE.finditer(body or ""):
+        attrs = _attrs(match.group(1))
+        action = urllib.parse.urljoin(page_url, attrs.get("action") or page_url)
+        method = (attrs.get("method") or "GET").upper()
+        fields: list[dict[str, str]] = []
+        for field_match in _FIELD_RE.finditer(match.group(2)):
+            field_attrs = _attrs(field_match.group(2))
+            name = field_attrs.get("name", "")
+            if not name:
+                continue
+            fields.append({
+                "name": name,
+                "type": (field_attrs.get("type") or field_match.group(1)).lower(),
+                "value": field_attrs.get("value", ""),
+            })
+        if not fields:
+            continue
+        forms.append({
+            "page": page_url,
+            "action": action,
+            "method": "POST" if method == "POST" else "GET",
+            "fields": fields,
+        })
+    return forms
+
+
+def parse_links(body: str, page_url: str, root_host: str) -> list[str]:
+    """Return same-host links found in the body, keeping query strings intact."""
+    links: list[str] = []
+    seen: set[str] = set()
+    for match in _ANCHOR_RE.finditer(body or ""):
+        href = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not href or href.lower().startswith(_SKIP_PREFIXES):
+            continue
+        absolute = urllib.parse.urljoin(page_url, href)
+        parsed = urllib.parse.urlparse(absolute)
+        if parsed.scheme not in ("http", "https"):
+            continue
+        if (parsed.hostname or "").lower() != root_host.lower():
+            continue
+        if parsed.path.lower().endswith(_SKIP_EXTENSIONS):
+            continue
+        clean = urllib.parse.urlunparse(parsed._replace(fragment=""))
+        if clean in seen:
+            continue
+        seen.add(clean)
+        links.append(clean)
+    return links
+
+
+async def crawl_site(
+    url: str,
+    max_pages: int = 20,
+    depth: int = 2,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Walk a live site and collect its pages, links, forms and injectable parameters.
+
+    Only same-host links are followed, binary assets are skipped, and every page
+    is fetched through the shared sweep cache so the attack stage never asks the
+    target for a page another probe already read in this assessment.
+    """
+    root = base_url(url)
+    root_host = host_of(url)
+    queue: list[tuple[str, int]] = [(root, 0)]
+    seen: set[str] = {root}
+    pages: list[dict[str, Any]] = []
+    forms: list[dict[str, Any]] = []
+    query_urls: list[str] = []
+
+    while queue and len(pages) < max_pages:
+        current, level = queue.pop(0)
+        res = await _sweep_get(current, timeout)
+        if res["status"] == 0:
+            continue
+        body = res["body"] or ""
+        pages.append({
+            "url": current,
+            "status": res["status"],
+            "title": extract_title(body),
+            "length": res["body_len"],
+            "depth": level,
+        })
+
+        page_forms = parse_forms(body, current)
+        forms.extend(page_forms)
+        for form in page_forms:
+            if form["method"] == "GET":
+                query_urls.append(form["action"])
+
+        if urllib.parse.urlparse(current).query:
+            query_urls.append(current)
+        if level >= depth:
+            continue
+
+        for link in parse_links(body, current, root_host):
+            if link in seen:
+                continue
+            seen.add(link)
+            if urllib.parse.urlparse(link).query:
+                query_urls.append(link)
+            queue.append((link, level + 1))
+
+    # One entry per (path, parameter set): the same point is not tested twice.
+    unique_queries: list[str] = []
+    seen_keys: set[tuple[str, tuple[str, ...]]] = set()
+    for candidate in query_urls:
+        parsed = urllib.parse.urlparse(candidate)
+        if not parsed.query:
+            continue
+        names = tuple(sorted({k for k, _ in urllib.parse.parse_qsl(parsed.query)}))
+        key = (f"{parsed.scheme}://{parsed.netloc}{parsed.path}", names)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique_queries.append(candidate)
+
+    return {
+        "root": root,
+        "pages": pages,
+        "forms": forms,
+        "query_urls": unique_queries,
+        "page_count": len(pages),
+        "form_count": len(forms),
+        "param_url_count": len(unique_queries),
+    }

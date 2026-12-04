@@ -2519,6 +2519,30 @@ async def _target_check(args: dict) -> dict:
     return result
 
 
+async def _auto_attack(args: dict) -> dict:
+    """Run the whole live attack chain against one target in a single call."""
+    from backend.services.attack_pipeline import LiveAttackPipeline
+
+    target = args.get("target", "localhost")
+    deep = bool(args.get("deep", False))
+    pipeline = LiveAttackPipeline(
+        target,
+        deep=deep,
+        max_points=12 if deep else 6,
+        max_pages=20 if deep else 15,
+        timeout=8.0 if deep else 6.0,
+    )
+    result = await pipeline.run()
+    counts = result.get("severity_counts") or {}
+    result["summary"] = (
+        f"{result.get('finding_count', 0)} confirmed finding(s) on {target} "
+        f"(critical={counts.get('critical', 0)}, high={counts.get('high', 0)}, "
+        f"medium={counts.get('medium', 0)}, low={counts.get('low', 0)}) "
+        f"in {result.get('duration', '?')}"
+    )
+    return result
+
+
 async def _http_sqli_test(args: dict) -> dict:
     """Pure-Python SQL injection tester - works without sqlmap installed."""
     target = args.get("target", "localhost")
@@ -3228,6 +3252,45 @@ def _register_redteam_tools(registry: "ToolRegistry") -> None:
             timeout=60,
         ),
         _http_sqli_test,
+    )
+
+    # 11. Live attack pipeline (recon -> crawl -> exploitation in one call)
+    registry.register(
+        ToolDefinition(
+            id="auto_attack",
+            name="Live Attack Pipeline",
+            description=(
+                "Run a complete real attack against one target in a single call: TCP port scan, "
+                "HTTP fingerprint, TLS audit, directory discovery, sensitive-file checks, crawl of "
+                "pages/forms/parameters, then active SQL injection, XSS, LFI and OS command injection "
+                "tests, including POST form fields. Needs no external binaries and no API key. "
+                "Every finding carries the request/response evidence that proved it. "
+                "Use this first for 'pentest X', 'attack X' or 'find vulnerabilities on X'; follow up "
+                "with sqlmap_exploit / xss_exploit / metasploit only once this pipeline confirms a bug."
+            ),
+            category=ToolCategory.EXPLOITATION,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "URL, hostname or IP to attack (e.g. https://example.com or 10.0.0.5)",
+                    },
+                    "deep": {
+                        "type": "boolean",
+                        "description": (
+                            "Test more parameters, crawl more pages and try LFI/RCE on every parameter "
+                            "(slower, more requests)."
+                        ),
+                    },
+                },
+                "required": ["target"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.HIGH,
+            timeout=900,
+        ),
+        _auto_attack,
     )
 
 

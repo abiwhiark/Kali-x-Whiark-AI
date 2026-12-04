@@ -87,6 +87,11 @@ You serve TWO modes based on the user's intent:
      * dnsrecon_scan      → Full DNS record enumeration (A, MX, NS, TXT, AXFR)
 
    EXPLOITATION & POST-EXPLOITATION (RED TEAM):
+     * auto_attack        → FULL LIVE ATTACK in one call: TCP port scan + HTTP/TLS fingerprint +
+                            directory/sensitive-file discovery + crawl of pages/forms/params +
+                            real SQLi/XSS/LFI/command-injection tests (incl. POST fields).
+                            Needs no Kali binaries and no API key. Use it for "attack X",
+                            "pentest X" or "find vulnerabilities on X".
      * target_check       → Pre-flight DNS/HTTP reachability check — use FIRST before any exploit
      * http_sqli_test     → Pure-Python SQL injection tester (no sqlmap needed — fast fallback)
      * sqlmap_scan        → SQL injection detection
@@ -134,6 +139,7 @@ You serve TWO modes based on the user's intent:
      * Metasploit exploit → target_check → metasploit (set module + options)
      * Directory enum     → gobuster_scan → nuclei_scan (exposures)
      * Brute force        → brute_force (or hydra_scan)
+     * Full web pentest   → auto_attack FIRST (one real chain), then sqlmap_exploit / metasploit on what it confirms
      * Full web pentest   → nmap_scan → whatweb_scan → gobuster_scan → nuclei_scan → nikto_scan → sslyze_scan
      * Full exploitation  → sqlmap_exploit / xss_exploit / metasploit / brute_force (based on findings)
      * WordPress site     → nmap_scan → whatweb_scan → wpscan_scan → nuclei_scan

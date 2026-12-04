@@ -121,6 +121,40 @@ the stage off, and the scanners only ever talk to the target you passed. Inside 
 REPL the `attack` command first asks you to confirm you own the target or have
 written permission, and that confirmation is what authorises any of this traffic.
 
+### Tool inventory and installing what is missing
+
+The tool knows what the machine actually has — Kali Linux and Windows alike — and
+installs a missing tool only after you say yes.
+
+```bash
+python3 cli.py -o "inventory"                 # platform, package managers, installed + missing
+python3 cli.py -o "needs sql injection test on a wordpress site"
+python3 cli.py -o "install nuclei"
+```
+
+Inside the REPL:
+
+```
+KaliAI ❯ inventory
+KaliAI ❯ needs sql injection and xss on this wordpress site
+KaliAI ❯ install sqlmap
+KaliAI ❯ attack https://target.example deep
+```
+
+What each command does:
+
+| Command | Behaviour |
+|---|---|
+| `inventory` | Detects the OS, the package managers present (`apt`, `dnf`, `pacman`, `apk`, `winget`, `choco`, `pip`, `go`), and scans PATH **plus** the usual install directories (`/usr/bin`, `/usr/local/bin`, `~/go/bin`, `%LOCALAPPDATA%\Programs`, WinGet links, Chocolatey, Scoop…). Lists every catalogued tool with the real binary path, the missing ones, and how many executables the system has in total. |
+| `needs <request>` | Maps the request to the tools it implies (SQL injection → `sqlmap`, WordPress → `wpscan`, XSS → `dalfox`, packet capture → `tcpdump`…), marks which are already installed, and prints the install command for each missing one. Offers to install them. |
+| `install <tool>` | Shows the exact command it will run, waits for `yes`, installs, then **re-checks PATH** and only reports success if the binary is really there. |
+| `attack <target>` | Before sending traffic, lists any missing scanners the run would use and offers to install them. |
+
+Safety rules baked in: nothing installs without an explicit `yes`; `sudo` is never
+executed for you — when a plan needs root the command is printed for you to run;
+and a tool that no package manager provides (for example Metasploit on Windows)
+returns a manual hint instead of a fake success.
+
 ---
 
 ## ⚠️ Common Errors & Fixes

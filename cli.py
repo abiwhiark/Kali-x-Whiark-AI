@@ -589,6 +589,9 @@ def print_help() -> None:
             ("",                           ""),
             ("— Autonomous Security Scans —", ""),
             ("scan <target>",              "Full AI-driven security assessment"),
+            ("inventory",                  "Installed / missing security tools on THIS system"),
+            ("needs <request>",            "Show which tools a request needs and what is missing"),
+            ("install <tool>",             "Install a missing tool (shows the command, asks first)"),
             ("attack <target>",            "LIVE ATTACK - real port scan + crawl + SQLi/XSS/LFI/RCE (no tools or API key needed)"),
             ("nmap scan on <target>",      "Port & service discovery"),
             ("sqlmap on <URL>",            "SQL injection test"),
@@ -971,6 +974,193 @@ async def run_assessment(orchestrator, objective: str, target: str | None, histo
         rprint("")
 
 
+def _print_inventory() -> None:
+    """Show which security tools this machine really has, straight from PATH."""
+    from backend.services import tool_manager as tm
+
+    data = tm.inventory()
+    if HAS_RICH:
+        console.rule("[bold cyan]SYSTEM TOOL INVENTORY[/bold cyan]", style="cyan")
+        rprint(f"  [cyan]{tm.summarise_inventory(data)}[/cyan]")
+        table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan",
+                      border_style="dim")
+        table.add_column("Tool", style="cyan bold", no_wrap=True)
+        table.add_column("Category", style="white")
+        table.add_column("Path", style="dim")
+        for item in data["catalog_installed"]:
+            table.add_row(item["id"], item["category"], item["path"])
+        console.print(table)
+        if data["catalog_missing"]:
+            rprint("[yellow]  Missing (run: install <tool>):[/yellow]")
+            rprint("   " + ", ".join(item["id"] for item in data["catalog_missing"]))
+    else:
+        print("--- SYSTEM TOOL INVENTORY ---")
+        print(" ", tm.summarise_inventory(data))
+        for item in data["catalog_installed"]:
+            print(f"  {item['id']:<15} {item['category']:<12} {item['path']}")
+        if data["catalog_missing"]:
+            print("  MISSING:", ", ".join(item["id"] for item in data["catalog_missing"]))
+    rprint("")
+
+
+async def _needs_flow(query: str) -> None:
+    """Answer "what do I need for this?" and offer the installs that are missing."""
+    import sys as _sys
+
+    from backend.services import tool_manager as tm
+
+    report = tm.missing_for_query(query or "")
+    if not report["needed"]:
+        rprint("  [dim]No catalogued tool is required for that request.[/dim]")
+        rprint("")
+        return
+
+    rprint(f"  [cyan]This request needs:[/cyan] {', '.join(report['needed'])}")
+    if report["installed"]:
+        rprint(f"  [green]Already installed:[/green] {', '.join(report['installed'])}")
+    if not report["missing"]:
+        rprint("  [green]Nothing is missing - it can run now.[/green]")
+        rprint("")
+        return
+
+    rprint(f"  [yellow]Missing:[/yellow] {', '.join(report['missing'])}")
+    installable: list[str] = []
+    for tool_id in report["missing"]:
+        plans = report["plans"].get(tool_id) or []
+        if plans:
+            installable.append(tool_id)
+            needs_root = " (needs root - run it yourself)" if plans[0].needs_root else ""
+            rprint(f"    {tool_id} -> {plans[0].label}{needs_root}")
+        else:
+            spec = tm.CATALOG_BY_ID.get(tool_id)
+            hint = getattr(spec, "manual", "") or "no package manager here provides it"
+            rprint(f"    {tool_id} -> [dim]{hint}[/dim]")
+
+    if not installable or not _sys.stdin.isatty():
+        rprint("")
+        return
+    try:
+        answer = input("  Install the missing tools now? [y/N] ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        answer = ""
+    if answer not in ("y", "yes"):
+        rprint("  [yellow]Nothing was installed.[/yellow]")
+        rprint("")
+        return
+    for tool_id in installable:
+        result = await tm.install_tool(tool_id, confirm=True)
+        colour = "green" if result["status"] == "installed" else "yellow"
+        detail = f" -> {result['path']}" if result.get("path") else ""
+        rprint(f"  [bold {colour}]-[/bold {colour}] {tool_id}: {result['status']}{detail}")
+        if result["status"] in ("manual", "failed") and (result.get("hint") or result.get("error")):
+            rprint(f"      [dim]{result.get('hint') or result.get('error')}[/dim]")
+    rprint("")
+
+
+async def _install_flow(raw_name: str) -> None:
+    """Install one tool: show the exact command, ask, run, verify."""
+    import sys as _sys
+
+    from backend.services import tool_manager as tm
+
+    spec_id = tm.resolve_tool_name(raw_name or "") or (raw_name or "").strip().lower()
+    if not spec_id:
+        rprint("[yellow]  Usage: install <tool>[/yellow]")
+        return
+
+    preview = await tm.install_tool(spec_id, confirm=False)
+    status = preview["status"]
+    if status == "already_installed":
+        rprint(f"  [green]OK {spec_id} is already installed:[/green] "
+               f"[cyan]{preview.get('path', '')}[/cyan]")
+        return
+    if status == "unknown_tool":
+        rprint(f"  [red]Not in the tool catalog:[/red] {spec_id}")
+        rprint("  [dim]Run: inventory   to see the known tools[/dim]")
+        return
+    if status == "manual":
+        rprint(f"  [yellow]{spec_id} cannot be installed automatically here.[/yellow]")
+        rprint(f"  [dim]{preview.get('hint', '')}[/dim]")
+        return
+
+    plans = preview.get("plans") or []
+    rprint(f"  [cyan]Install plan for {spec_id}:[/cyan]")
+    for index, plan in enumerate(plans, 1):
+        needs_root = "  [yellow](needs root - you run it, I never sudo)[/yellow]" \
+            if plan["needs_root"] else ""
+        rprint(f"    {index}. [white]{plan['label']}[/white]{needs_root}")
+    if preview.get("hint"):
+        rprint(f"  [dim]{preview['hint']}[/dim]")
+
+    if not _sys.stdin.isatty():
+        rprint("  [yellow]Nothing was installed (non-interactive session).[/yellow]")
+        return
+    try:
+        answer = input("  Install this? Type yes to confirm: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        answer = ""
+    if answer not in ("y", "yes"):
+        rprint("  [yellow]Cancelled - nothing was installed.[/yellow]")
+        return
+
+    rprint("  [cyan]Installing... this can take a minute.[/cyan]")
+    result = await tm.install_tool(spec_id, confirm=True)
+    if result["status"] == "installed":
+        rprint(f"  [green]OK {spec_id} installed:[/green] [cyan]{result.get('path', '')}[/cyan]")
+        rprint(f"  [dim]{result.get('plan', {}).get('label', '')}[/dim]")
+    elif result["status"] == "manual":
+        rprint(f"  [yellow]{result.get('hint', '')}[/yellow]")
+    else:
+        rprint(f"  [red]{spec_id} is still missing ({result['status']}).[/red]")
+        if result.get("error"):
+            rprint(f"  [dim]{result['error']}[/dim]")
+    rprint("")
+
+
+async def _offer_missing_scanners(deep: bool, tools_enabled: bool) -> None:
+    """Before an attack, offer to install the scanners this run would use."""
+    import sys as _sys
+
+    from backend.services import tool_manager as tm
+
+    if not tools_enabled:
+        return
+    wanted = ["nmap", "whatweb", "nikto", "nuclei"]
+    if deep:
+        wanted += ["sqlmap", "gobuster"]
+    installed = tm.scan_installed()
+    missing = [tool_id for tool_id in wanted if tool_id not in installed]
+    if not missing:
+        return
+
+    plans = {tool_id: tm.plan_install(tool_id) for tool_id in missing}
+    installable = [tool_id for tool_id in missing if plans[tool_id]]
+    rprint(f"  [yellow]Scanners not installed:[/yellow] {', '.join(missing)}")
+    if not installable:
+        rprint("  [dim]No package manager here can install them; the built-in checks still run.[/dim]")
+        return
+    for tool_id in installable:
+        plan = plans[tool_id][0]
+        needs_root = " [yellow](needs root - run it yourself)[/yellow]" if plan.needs_root else ""
+        rprint(f"    [white]{tool_id}[/white] -> {plan.label}{needs_root}")
+    if not _sys.stdin.isatty():
+        return
+    try:
+        answer = input("  Install the missing scanners now? [y/N] ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        answer = ""
+    if answer not in ("y", "yes"):
+        return
+    for tool_id in installable:
+        result = await tm.install_tool(tool_id, confirm=True)
+        colour = "green" if result["status"] == "installed" else "yellow"
+        detail = f" -> {result['path']}" if result.get("path") else ""
+        rprint(f"  [bold {colour}]-[/bold {colour}] {tool_id}: {result['status']}{detail}")
+        if result["status"] == "manual" and result.get("hint"):
+            rprint(f"      [dim]{result['hint']}[/dim]")
+    rprint("")
+
+
 def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
     """Split attack arguments into the target, the deep flag and scan options.
 
@@ -1064,6 +1254,8 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
             jar = attempt["cookies"]
             colour = "green" if attempt["ok"] else "red"
             rprint(f"  [bold {colour}]•[/bold {colour}] [cyan]auth        [/cyan] {attempt['detail']}")
+
+    await _offer_missing_scanners(deep, opts["use_tools"])
 
     mode = "deep" if deep else "fast"
     rprint("")
@@ -1217,6 +1409,22 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 for t in tools_list:
                     print(f"  {t['tool_id']:<15} [{t['installed']}]  {t['description']}")
             rprint("")
+            continue
+
+        elif lower in ("inventory", "system tools", "tools installed", "tool inventory"):
+            _print_inventory()
+            continue
+
+        elif lower.startswith(("needs ", "tools for ")):
+            _needs_query = (user_input.split(" ", 2)[2] if lower.startswith("tools for ")
+                            else user_input.split(" ", 1)[1]).strip()
+            await _needs_flow(_needs_query)
+            continue
+
+        elif lower.startswith(("install ", "tools install ", "tool install ")):
+            _install_name = (user_input.split(" ", 2)[2] if lower.startswith(("tools install ", "tool install "))
+                             else user_input.split(" ", 1)[1]).strip()
+            await _install_flow(_install_name)
             continue
 
         elif lower in ("yes", "authorized", "authorised", "i have permission",
@@ -1713,7 +1921,15 @@ async def main() -> None:
     if args.objective:
         print_banner(orchestrator.is_demo_mode, provider, get_model_name(cfg, orchestrator))
         _one_shot = args.objective.strip()
-        if _one_shot.lower().startswith(("attack ", "/attack ", "autoattack ")):
+        if _one_shot.lower() in ("inventory", "tools installed", "system tools", "tool inventory"):
+            _print_inventory()
+        elif _one_shot.lower().startswith(("needs ", "tools for ")):
+            await _needs_flow(_one_shot.split("needs ", 1)[1].strip()
+                              if _one_shot.lower().startswith("needs ")
+                              else _one_shot.split("for ", 1)[1].strip())
+        elif _one_shot.lower().startswith(("install ", "tools install ", "tool install ")):
+            await _install_flow(_one_shot.split("install ", 1)[1].strip())
+        elif _one_shot.lower().startswith(("attack ", "/attack ", "autoattack ")):
             await _run_live_attack(_one_shot.split(" ", 1)[1].strip() or (args.target or "localhost"))
         elif is_scan_request(args.objective, has_target=bool(args.target)):
             await run_assessment(orchestrator, objective=args.objective, target=args.target)

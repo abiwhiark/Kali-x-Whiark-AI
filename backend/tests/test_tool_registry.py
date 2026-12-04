@@ -1,16 +1,42 @@
 """
 Unit tests for the Tool Registry and mock tool implementations.
+
+Binary-dependent tests force the mock path via monkeypatch: asserting the
+mock payload must not depend on whether nmap/whatweb happen to be installed
+on the machine running the suite.
 """
 
-import pytest
 import asyncio
-from backend.models.schemas import ToolCallRequest
-from backend.services.tool_registry.registry import ToolRegistry, create_default_registry
+
+import pytest
+
+from backend.models.schemas import ToolCallRequest, ToolDefinition, ToolCategory, ToolStatus
+from backend.services.tool_registry import registry as registry_module
+from backend.services.tool_registry.registry import (
+    ToolRegistry,
+    create_default_registry,
+    _mock_nmap,
+    _real_nmap,
+)
 
 
 @pytest.fixture
 def registry():
     return create_default_registry()
+
+
+@pytest.fixture
+def mock_only_registry(monkeypatch):
+    """Registry built as if no Kali binaries were installed on this machine."""
+    monkeypatch.setattr(registry_module, "_find_binary", lambda name: None)
+    return registry_module.create_registry()
+
+
+@pytest.fixture
+def all_binaries_registry(monkeypatch):
+    """Registry built as if every Kali binary were installed on this machine."""
+    monkeypatch.setattr(registry_module, "_find_binary", lambda name: f"/usr/bin/{name}")
+    return registry_module.create_registry()
 
 
 def test_registry_contains_all_seven_tools(registry):
@@ -31,21 +57,57 @@ def test_registry_contains_all_seven_tools(registry):
 
 
 @pytest.mark.asyncio
-async def test_tool_execution_nmap(registry):
-    req = ToolCallRequest(tool_id="nmap_scan", arguments={"target": "127.0.0.1", "profile": "quick"}, target="127.0.0.1")
-    result = await registry.execute(req)
+async def test_tool_execution_nmap_mock_fallback(mock_only_registry):
+    req = ToolCallRequest(
+        tool_id="nmap_scan",
+        arguments={"target": "127.0.0.1", "profile": "quick"},
+        target="127.0.0.1",
+    )
+    result = await mock_only_registry.execute(req)
+
     assert result.success is True
     assert result.output.get("mock") is True
+    assert result.output.get("engine") == "mock_fallback"
     assert "ports" in result.output
+    assert result.output["ports"], "mock nmap should report simulated ports"
     assert result.execution_time >= 0.0
 
 
 @pytest.mark.asyncio
-async def test_tool_execution_whatweb(registry):
-    req = ToolCallRequest(tool_id="whatweb_scan", arguments={"target": "localhost"}, target="localhost")
-    result = await registry.execute(req)
+async def test_tool_execution_whatweb_mock_fallback(mock_only_registry):
+    req = ToolCallRequest(
+        tool_id="whatweb_scan",
+        arguments={"target": "localhost"},
+        target="localhost",
+    )
+    result = await mock_only_registry.execute(req)
+
     assert result.success is True
+    assert result.output.get("mock") is True
     assert "technologies" in result.output
+
+
+def test_pick_executor_uses_mock_when_binary_missing(monkeypatch):
+    monkeypatch.setattr(registry_module, "_find_binary", lambda name: None)
+
+    executor, status = registry_module._pick_executor(_real_nmap, _mock_nmap, "nmap")
+
+    assert executor is _mock_nmap
+    assert status is ToolStatus.MOCK
+
+
+def test_pick_executor_uses_real_executor_when_binary_found(monkeypatch):
+    monkeypatch.setattr(registry_module, "_find_binary", lambda name: f"/usr/bin/{name}")
+
+    executor, status = registry_module._pick_executor(_real_nmap, _mock_nmap, "nmap")
+
+    assert executor is _real_nmap
+    assert status is ToolStatus.AVAILABLE
+
+
+def test_registry_reports_availability_from_binary_detection(mock_only_registry, all_binaries_registry):
+    assert mock_only_registry.get_definition("nmap_scan").status is ToolStatus.MOCK
+    assert all_binaries_registry.get_definition("nmap_scan").status is ToolStatus.AVAILABLE
 
 
 @pytest.mark.asyncio
@@ -59,7 +121,6 @@ async def test_tool_execution_nonexistent(registry):
 @pytest.mark.asyncio
 async def test_tool_timeout_handling():
     reg = ToolRegistry()
-    from backend.models.schemas import ToolDefinition, ToolCategory, ToolStatus
 
     async def slow_executor(args):
         await asyncio.sleep(5)

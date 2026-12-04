@@ -73,13 +73,17 @@ def _cache_put(key: tuple[Any, ...], value: Any) -> None:
     _scan_cache[key] = (time.monotonic(), copy.deepcopy(value))
 
 
-async def _sweep_get(url: str, timeout: float) -> dict[str, Any]:
+async def _sweep_get(
+    url: str, timeout: float, cookies: dict[str, str] | None = None
+) -> dict[str, Any]:
     """GET one path per scan window; overlapping sweeps share the response."""
-    key = ("get", url)
+    key = ("get", url, tuple(sorted((cookies or {}).items())))
     cached = _cache_get(key)
     if cached is not None:
         return cached
-    res = await http_request(url, timeout=timeout, body_limit=SWEEP_BODY_LIMIT)
+    res = await http_request(
+        url, timeout=timeout, body_limit=SWEEP_BODY_LIMIT, cookies=cookies
+    )
     _cache_put(key, res)
     return res
 
@@ -323,8 +327,14 @@ def _http_blocking(
 
     current = url
     chain: list[dict[str, Any]] = []
+    # A login usually answers 302 and puts the session on that hop, so the
+    # cookies have to survive the redirect that follows it.
+    set_cookies: list[str] = []
     for _hop in range(max_redirects + 1):
         result = _http_once(current, method, headers, timeout, body_limit, data)
+        set_cookies.extend(
+            value for key, value in result["headers"].items() if key.lower() == "set-cookie"
+        )
         status = result["status"]
         location = ""
         for key, value in result["headers"].items():
@@ -340,6 +350,7 @@ def _http_blocking(
             continue
         result["redirects"] = chain
         result["final_url"] = current
+        result["set_cookie"] = set_cookies
         return result
 
     return {
@@ -357,14 +368,20 @@ async def http_request(
     max_redirects: int = 5,
     body_limit: int = MAX_BODY,
     data: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Perform one HTTP request (blocking work in a worker thread).
 
     ``data`` submits the request as an application/x-www-form-urlencoded POST,
     which is how login and search forms are tested during an attack run.
+    ``cookies`` carries a session, so an authenticated attack stays logged in.
     """
     body: bytes | None = None
     extra: dict[str, str] = {}
+    if cookies:
+        extra["Cookie"] = "; ".join(
+            f"{k}={v}" for k, v in cookies.items() if k and v is not None
+        )
     if data is not None:
         body = urllib.parse.urlencode(data).encode()
         extra["Content-Type"] = "application/x-www-form-urlencoded"
@@ -395,6 +412,19 @@ def extract_title(body: str) -> str:
 def extract_generator(body: str) -> str:
     m = _GENERATOR_RE.search(body or "")
     return m.group(1).strip() if m else ""
+
+
+def _response_cookies(response: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every cookie the response set, including cookies set on redirect hops."""
+    raw = list(response.get("set_cookie") or [])
+    raw.extend(
+        value for key, value in (response.get("headers") or {}).items()
+        if key.lower() == "set-cookie"
+    )
+    cookies: list[dict[str, Any]] = []
+    for value in raw:
+        cookies.extend(_parse_cookies({"set-cookie": value}))
+    return cookies
 
 
 def _parse_cookies(headers: dict[str, str]) -> list[dict[str, Any]]:
@@ -1160,13 +1190,16 @@ async def _inject_request(
     method: str = "GET",
     form: dict[str, str] | None = None,
     timeout: float = 8.0,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send one payload through the parameter, as a GET query or a form POST."""
     if method.upper() == "POST":
         fields = dict(form or {})
         fields[param] = value
-        return await http_request(url, data=fields, timeout=timeout)
-    return await http_request(_with_param(url, param, value), timeout=timeout)
+        return await http_request(url, data=fields, timeout=timeout, cookies=cookies)
+    return await http_request(
+        _with_param(url, param, value), timeout=timeout, cookies=cookies
+    )
 
 
 async def sqli_probe(
@@ -1174,6 +1207,7 @@ async def sqli_probe(
     timeout: float = 8.0,
     method: str = "GET",
     form: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Error-based and boolean-based SQL injection detection on a URL or form."""
     if not url.startswith(("http://", "https://")):
@@ -1185,9 +1219,9 @@ async def sqli_probe(
                 "total_params_tested": 0, "error": "No query parameters to test"}
 
     baseline = (
-        await http_request(url, data=form or {}, timeout=timeout)
+        await http_request(url, data=form or {}, timeout=timeout, cookies=cookies)
         if is_post
-        else await http_request(url, timeout=timeout)
+        else await http_request(url, timeout=timeout, cookies=cookies)
     )
     base_len = baseline["body_len"]
 
@@ -1205,7 +1239,7 @@ async def sqli_probe(
     for param in params:
         for payload in error_payloads:
             probe_url = url if is_post else _with_param(url, param, payload)
-            res = await _inject_request(url, param, payload, method, form, timeout)
+            res = await _inject_request(url, param, payload, method, form, timeout, cookies)
             low = res["body"].lower()
             hit = next((sig for sig in _ERROR_SIGNATURES if sig in low), None)
             if hit:
@@ -1220,8 +1254,8 @@ async def sqli_probe(
             continue
 
         for true_payload, false_payload in boolean_pairs:
-            t_res = await _inject_request(url, param, true_payload, method, form, timeout)
-            f_res = await _inject_request(url, param, false_payload, method, form, timeout)
+            t_res = await _inject_request(url, param, true_payload, method, form, timeout, cookies)
+            f_res = await _inject_request(url, param, false_payload, method, form, timeout, cookies)
             if t_res["status"] == 0 or f_res["status"] == 0:
                 continue
             delta = abs(t_res["body_len"] - f_res["body_len"])
@@ -1261,6 +1295,7 @@ async def xss_probe(
     timeout: float = 8.0,
     method: str = "GET",
     form: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Reflected XSS detection: inject payloads and look for unencoded reflection."""
     if not url.startswith(("http://", "https://")):
@@ -1277,7 +1312,7 @@ async def xss_probe(
     for name in params:
         for payload in XSS_PAYLOADS:
             probe_url = url if is_post else _with_param(url, name, payload)
-            res = await _inject_request(url, name, payload, method, form, timeout)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
             content_type = next(
                 (v for k, v in res["headers"].items() if k.lower() == "content-type"), ""
             ).lower()
@@ -1330,6 +1365,7 @@ async def lfi_probe(
     timeout: float = 8.0,
     method: str = "GET",
     form: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Local File Inclusion detection using traversal and wrapper payloads."""
     if not url.startswith(("http://", "https://")):
@@ -1346,7 +1382,7 @@ async def lfi_probe(
     for name in params:
         for payload in LFI_PAYLOADS:
             probe_url = url if is_post else _with_param(url, name, payload)
-            res = await _inject_request(url, name, payload, method, form, timeout)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
             body = res["body"]
             sig = next((s for s in _LFI_SIGNATURES if s in body), None)
             if sig:
@@ -1382,6 +1418,7 @@ async def rce_probe(
     timeout: float = 8.0,
     method: str = "GET",
     form: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Command injection detection: inject shell metacharacters and look for command output."""
     if not url.startswith(("http://", "https://")):
@@ -1405,7 +1442,7 @@ async def rce_probe(
     for name in params:
         for payload in RCE_PAYLOADS:
             probe_url = url if is_post else _with_param(url, name, payload)
-            res = await _inject_request(url, name, payload, method, form, timeout)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
             body = res["body"]
             matched = next((rx.pattern for rx in _RCE_SIGNATURES if rx.search(body)), None)
             if matched and payload not in body:
@@ -1419,7 +1456,7 @@ async def rce_probe(
             break
 
         for payload in marker_payloads:
-            res = await _inject_request(url, name, payload, method, form, timeout)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
             body = res["body"]
             if marker in body and payload not in body:
                 confirmed.append({
@@ -1613,6 +1650,7 @@ async def crawl_site(
     max_pages: int = 20,
     depth: int = 2,
     timeout: float = 8.0,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Walk a live site and collect its pages, links, forms and injectable parameters.
 
@@ -1630,7 +1668,7 @@ async def crawl_site(
 
     while queue and len(pages) < max_pages:
         current, level = queue.pop(0)
-        res = await _sweep_get(current, timeout)
+        res = await _sweep_get(current, timeout, cookies)
         if res["status"] == 0:
             continue
         body = res["body"] or ""
@@ -1683,4 +1721,106 @@ async def crawl_site(
         "page_count": len(pages),
         "form_count": len(forms),
         "param_url_count": len(unique_queries),
+    }
+
+
+# ── Authenticated scanning ─────────────────────────────────────────────────
+
+_LOGIN_USER_HINTS = ("user", "username", "email", "login", "account", "uname", "uid")
+_LOGIN_FAILURE_MARKERS = (
+    "login failed", "invalid credentials", "incorrect username", "wrong password",
+    "invalid login", "authentication failed",
+)
+
+
+def parse_cookie_string(raw: str) -> dict[str, str]:
+    """Turn a browser Cookie header value ("a=1; b=2") into a session jar."""
+    jar: dict[str, str] = {}
+    for part in (raw or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        if name.strip():
+            jar[name.strip()] = value.strip()
+    return jar
+
+
+async def login_form(
+    url: str,
+    username: str,
+    password: str,
+    cookies: dict[str, str] | None = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Log in through the page's own form and return the session cookies.
+
+    Hidden fields such as CSRF tokens are replayed exactly as the page supplied
+    them, which is what makes logins to apps like DVWA work. Success is only
+    reported when the target issued a new cookie and the response does not say
+    the login was rejected.
+    """
+    page = url if url.startswith(("http://", "https://")) else f"http://{url}"
+    jar: dict[str, str] = dict(cookies or {})
+    landing = await http_request(page, timeout=timeout, cookies=jar or None)
+    if landing["status"] == 0:
+        return {"ok": False, "cookies": jar,
+                "detail": f"login page unreachable: {landing['error']}"}
+    for cookie in _response_cookies(landing):
+        jar[cookie["name"]] = cookie["value"]
+
+    action_page = landing.get("final_url") or page
+    forms = [
+        form for form in parse_forms(landing["body"], action_page)
+        if any(field["type"] == "password" for field in form["fields"])
+    ]
+    if not forms:
+        return {"ok": False, "cookies": jar,
+                "detail": f"no login form with a password field on {action_page}"}
+    form = next((f for f in forms if f["method"] == "POST"), forms[0])
+
+    fields: dict[str, str] = {}
+    for field in form["fields"]:
+        name, kind = field["name"], field["type"]
+        lowered = name.lower()
+        if kind == "password":
+            fields[name] = password
+        elif kind in ("submit", "button", "image"):
+            fields[name] = field.get("value") or name
+        elif "pass" not in lowered and any(hint in lowered for hint in _LOGIN_USER_HINTS):
+            fields[name] = username
+        else:
+            fields[name] = field.get("value", "")
+
+    before = dict(jar)
+    if form["method"] == "POST":
+        response = await http_request(
+            form["action"], data=fields, timeout=timeout, cookies=jar or None
+        )
+    else:
+        separator = "&" if "?" in form["action"] else "?"
+        response = await http_request(
+            form["action"] + separator + urllib.parse.urlencode(fields),
+            timeout=timeout, cookies=jar or None,
+        )
+    for cookie in _response_cookies(response):
+        jar[cookie["name"]] = cookie["value"]
+
+    body_low = (response["body"] or "").lower()
+    rejected = next((marker for marker in _LOGIN_FAILURE_MARKERS if marker in body_low), "")
+    issued = sorted(k for k, v in jar.items() if before.get(k) != v)
+    if not issued:
+        detail = f"login POST returned HTTP {response['status']} but set no cookie"
+    elif rejected:
+        detail = f"target rejected the login ('{rejected}')"
+    else:
+        detail = f"logged in, session cookie(s): {', '.join(issued)}"
+
+    return {
+        "ok": bool(issued) and not rejected,
+        "cookies": jar,
+        "detail": detail,
+        "status": response["status"],
+        "url": form["action"],
+        "fields": sorted(fields),
     }

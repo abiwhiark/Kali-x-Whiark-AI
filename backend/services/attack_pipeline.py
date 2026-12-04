@@ -132,6 +132,8 @@ class LiveAttackPipeline:
         timeout: float = 6.0,
         deep: bool = False,
         port_profile: str = "quick",
+        cookies: dict[str, str] | None = None,
+        endpoints: list[str] | None = None,
     ) -> None:
         self.target = (target or "").strip()
         parsed = urllib.parse.urlparse(
@@ -146,6 +148,12 @@ class LiveAttackPipeline:
         self.timeout = timeout
         self.deep = deep
         self.port_profile = port_profile
+        # Session cookies from a form login or from --cookie keep every later
+        # stage inside the authenticated area.
+        self.cookies = dict(cookies or {})
+        # Endpoints the crawler cannot see (SPA APIs, JSON routes) that the
+        # operator wants tested anyway.
+        self.endpoints = [e.strip() for e in (endpoints or []) if e and e.strip()]
         self.findings: list[dict[str, Any]] = []
 
     # ── Plumbing ────────────────────────────────────────────────────────────
@@ -355,7 +363,10 @@ class LiveAttackPipeline:
 
     async def _attack_surface(self, root: str) -> dict[str, Any]:
         await self._step("crawl", "running", f"Crawling {root} for links, forms and parameters")
-        crawl = await ps.crawl_site(root, max_pages=self.max_pages, depth=2, timeout=self.timeout)
+        crawl = await ps.crawl_site(
+            root, max_pages=self.max_pages, depth=2, timeout=self.timeout,
+            cookies=self.cookies or None,
+        )
         await self._step(
             "crawl", "done",
             f"{crawl['page_count']} page(s), {crawl['form_count']} form(s), "
@@ -365,6 +376,13 @@ class LiveAttackPipeline:
 
     def _injection_points(self, crawl: dict[str, Any]) -> list[dict[str, Any]]:
         points: list[dict[str, Any]] = []
+
+        # Operator-supplied endpoints first: they are usually the only route
+        # to an API behind a single-page frontend, so they must be tested.
+        for raw in self.endpoints:
+            url = raw if raw.startswith(("http://", "https://")) else f"http://{raw}"
+            for param in ps._params_of(url):
+                points.append({"url": url, "param": param, "method": "GET", "form": None})
 
         for url in crawl.get("query_urls", []):
             for param in ps._params_of(url):
@@ -404,7 +422,9 @@ class LiveAttackPipeline:
         endpoint = f"{url} [{method} {param}]"
         found: list[dict[str, Any]] = []
 
-        sqli = await ps.sqli_probe(url, timeout=self.timeout, method=method, form=form)
+        sqli = await ps.sqli_probe(
+            url, timeout=self.timeout, method=method, form=form, cookies=self.cookies or None
+        )
         for item in sqli.get("evidence", []):
             payload = item.get("payload") or f"{item.get('true_payload')} / {item.get('false_payload')}"
             found.append(_finding(
@@ -426,7 +446,10 @@ class LiveAttackPipeline:
                 source="auto_attack:sqli",
             ))
 
-        xss = await ps.xss_probe(url, param=param, timeout=self.timeout, method=method, form=form)
+        xss = await ps.xss_probe(
+            url, param=param, timeout=self.timeout, method=method, form=form,
+            cookies=self.cookies or None,
+        )
         for item in xss.get("reflected_payloads", []):
             found.append(_finding(
                 title=f"Reflected XSS in parameter '{param}'",
@@ -443,7 +466,10 @@ class LiveAttackPipeline:
             ))
 
         if self.deep or param.lower() in _SENSITIVE_PARAM_HINTS:
-            lfi = await ps.lfi_probe(url, param=param, timeout=self.timeout, method=method, form=form)
+            lfi = await ps.lfi_probe(
+                url, param=param, timeout=self.timeout, method=method, form=form,
+                cookies=self.cookies or None,
+            )
             for item in lfi.get("confirmed_payloads", []):
                 found.append(_finding(
                     title=f"Local file inclusion in parameter '{param}'",
@@ -459,7 +485,10 @@ class LiveAttackPipeline:
                     source="auto_attack:lfi",
                 ))
 
-            rce = await ps.rce_probe(url, param=param, timeout=self.timeout, method=method, form=form)
+            rce = await ps.rce_probe(
+                url, param=param, timeout=self.timeout, method=method, form=form,
+                cookies=self.cookies or None,
+            )
             for item in rce.get("confirmed_payloads", []):
                 found.append(_finding(
                     title=f"OS command injection in parameter '{param}'",
@@ -584,6 +613,8 @@ class LiveAttackPipeline:
             "tls": tls,
             "discovered_paths": len(content.get("discovered", [])),
             "exposed_files": [item["path"] for item in content.get("exposed", [])],
+            "authenticated": bool(self.cookies),
+            "seeded_endpoints": list(self.endpoints),
             "pages_crawled": crawl.get("page_count", 0),
             "forms_found": crawl.get("form_count", 0),
             "parameters_found": crawl.get("param_url_count", 0),

@@ -971,19 +971,65 @@ async def run_assessment(orchestrator, objective: str, target: str | None, histo
         rprint("")
 
 
+def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
+    """Split attack arguments into the target, the deep flag and scan options.
+
+    Supported: ``attack <target> [deep] [--login user:pass] [--login-path PATH]
+    [--cookie "a=b; c=d"] [--endpoint URL]`` (``--endpoint`` is repeatable).
+    """
+    import shlex
+
+    opts: dict = {"cookies": {}, "login": "", "login_path": "/login", "endpoints": []}
+    try:
+        tokens = shlex.split(line or "")
+    except ValueError:
+        tokens = (line or "").split()
+
+    target = ""
+    deep = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        key, separator, inline = token.partition("=")
+        if token in ("deep", "--deep"):
+            deep = True
+        elif key in ("--cookie", "--login", "--login-path", "--endpoint"):
+            value = inline if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
+            if not separator:
+                index += 1
+            if key == "--cookie":
+                from backend.services.python_scanner import parse_cookie_string
+                opts["cookies"].update(parse_cookie_string(value))
+            elif key == "--login":
+                opts["login"] = value.strip()
+            elif key == "--login-path":
+                opts["login_path"] = value.strip() or "/login"
+            else:
+                opts["endpoints"].append(value.strip())
+        elif not target:
+            target = token
+        index += 1
+    return target, deep, opts
+
+
 async def _run_live_attack(target: str, deep: bool = False) -> None:
     """Run the real attack chain (recon -> crawl -> injection) and print its findings.
 
     This path needs no AI provider and no Kali binaries: every stage sends real
-    requests, so it produces evidence even on a clean install.
+    requests, so it produces evidence even on a clean install. Session cookies
+    (--cookie or a real form login via --login user:pass) keep every stage inside
+    an authenticated area, and --endpoint adds API routes the crawler cannot see.
     """
-    from backend.services.attack_pipeline import LiveAttackPipeline, render_report
-    from backend.services.python_scanner import clear_scan_cache
+    from urllib.parse import urljoin, urlsplit
 
-    target = (target or "").strip()
-    if target.lower().endswith(" deep"):
-        target = target[: -len(" deep")].strip()
-        deep = True
+    from backend.services.attack_pipeline import LiveAttackPipeline, render_report
+    from backend.services.python_scanner import clear_scan_cache, login_form
+
+    target, parsed_deep, opts = _parse_attack_line(target or "")
+    deep = deep or parsed_deep
+    if not target:
+        rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass][/red]")
+        return
 
     clear_scan_cache()
 
@@ -992,12 +1038,37 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
         colour = {"done": "green", "failed": "red", "skipped": "yellow"}.get(status, "cyan")
         rprint(f"  [bold {colour}]•[/bold {colour}] [cyan]{event['stage']:<12}[/cyan] {event['detail']}")
 
+    jar = dict(opts["cookies"])
+    if opts["login"]:
+        username, _, secret = opts["login"].partition(":")
+        if not username or not secret:
+            rprint("[yellow]  --login expects user:password — continuing without a login[/yellow]")
+        else:
+            base = target if "://" in target else f"http://{target}"
+            parts = urlsplit(base)
+            login_url = urljoin(f"{parts.scheme}://{parts.netloc}/", opts["login_path"].lstrip("/"))
+            rprint(f"  [cyan]•[/cyan] [cyan]auth        [/cyan] Logging in to {login_url} as {username}")
+            attempt = await login_form(login_url, username, secret, cookies=jar or None)
+            jar = attempt["cookies"]
+            colour = "green" if attempt["ok"] else "red"
+            rprint(f"  [bold {colour}]•[/bold {colour}] [cyan]auth        [/cyan] {attempt['detail']}")
+
     mode = "deep" if deep else "fast"
     rprint("")
-    rprint(f"  [bold red]LIVE ATTACK[/bold red] -> [cyan]{target}[/cyan]  [dim]({mode} mode, real traffic)[/dim]")
+    extra = []
+    if jar:
+        extra.append("session")
+    if opts["endpoints"]:
+        extra.append(f"{len(opts['endpoints'])} seeded endpoint(s)")
+    suffix = f", {', '.join(extra)}" if extra else ""
+    rprint(f"  [bold red]LIVE ATTACK[/bold red] -> [cyan]{target}[/cyan]  "
+           f"[dim]({mode} mode, real traffic{suffix})[/dim]")
     rprint("")
     try:
-        result = await LiveAttackPipeline(target, on_step=_on_step, deep=deep).run()
+        result = await LiveAttackPipeline(
+            target, on_step=_on_step, deep=deep,
+            cookies=jar or None, endpoints=opts["endpoints"],
+        ).run()
     except KeyboardInterrupt:
         rprint("[bold yellow]  Attack interrupted by user.[/bold yellow]")
         rprint("")
@@ -1358,20 +1429,19 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             ("attack ", "/attack ", "autoattack ", "/autoattack ")
         ):
             if " " not in user_input:
-                rprint("[red]  Usage: attack <URL or host> [deep][/red]")
+                rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass] "
+                       "[--cookie \"a=b\"] [--endpoint URL][/red]")
                 continue
-            attack_target = user_input.split(" ", 1)[1].strip()
-            if not attack_target:
-                rprint("[red]  Usage: attack <URL or host> [deep][/red]")
+            raw_args = user_input.split(" ", 1)[1].strip()
+            if not raw_args:
+                rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass][/red]")
                 continue
-            deep = attack_target.lower().endswith(" deep")
-            if deep:
-                attack_target = attack_target[: -len(" deep")].strip()
-            persistent_target = attack_target
-            orchestrator.authorize_target(attack_target)
+            bare_target, _deep_flag, _opts = _parse_attack_line(raw_args)
+            persistent_target = bare_target or raw_args
+            orchestrator.authorize_target(persistent_target)
             from backend.services.security.consent_gate import get_consent_gate
-            get_consent_gate().grant_consent(attack_target, acknowledgement="attack command")
-            await _run_live_attack(attack_target, deep=deep)
+            get_consent_gate().grant_consent(persistent_target, acknowledgement="attack command")
+            await _run_live_attack(raw_args)
             continue
 
         # ── AI Provider & Model Switching ───────────────────────────

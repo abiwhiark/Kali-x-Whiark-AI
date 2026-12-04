@@ -209,3 +209,113 @@ def test_registry_exposes_the_attack_pipeline():
     assert definition is not None
     assert definition.category is ToolCategory.EXPLOITATION
     assert definition.input_schema["required"] == ["target"]
+
+
+class _AuthLabHandler(BaseHTTPRequestHandler):
+    """A login-protected app: CSRF token on the form, session cookie required."""
+
+    def _jar(self) -> dict[str, str]:
+        return ps.parse_cookie_string(self.headers.get("Cookie", ""))
+
+    def _send(
+        self,
+        status: int,
+        body: str,
+        content_type: str = "text/html",
+        extra: list[tuple[str, str]] | None = None,
+    ) -> None:
+        payload = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in extra or []:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/login":
+            self._send(200, '<form method="post" action="/login">'
+                            '<input name="user" value="">'
+                            '<input type="password" name="pass" value="">'
+                            '<input type="hidden" name="token" value="t0ken">'
+                            '<input type="submit" name="Login" value="Login"></form>')
+            return
+        if self._jar().get("sid") != "ok":
+            self._send(302, "", extra=[("Location", "/login")])
+            return
+        if parsed.path == "/":
+            self._send(200, '<h1>Home</h1><a href="/app">app</a>'
+                            '<a href="/app/other?x=1">other</a>')
+            return
+        if parsed.path == "/app":
+            self._send(200, '<h1>App</h1><a href="/app/other?x=1">other</a>')
+            return
+        if parsed.path == "/app/other":
+            value = urllib.parse.parse_qs(parsed.query).get("x", [""])[0]
+            self._send(200, f"<p>other {value}</p>")
+            return
+        if parsed.path == "/app/items":
+            item = urllib.parse.parse_qs(parsed.query).get("item", [""])[0]
+            if "'" in item:
+                self._send(500, f"<pre>SQLITE_ERROR: unrecognized token near {item}</pre>")
+                return
+            self._send(200, f"<p>item {item}</p>")
+            return
+        self._send(404, "not found", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib naming
+        length = int(self.headers.get("Content-Length") or 0)
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode()).items()}
+        if (form.get("token") != "t0ken" or form.get("user") != "admin"
+                or form.get("pass") != "labpass"):
+            self._send(200, "<p>Login failed</p>")
+            return
+        self._send(302, "", extra=[("Location", "/app"), ("Set-Cookie", "sid=ok; Path=/; HttpOnly")])
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def auth_site():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _AuthLabHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_login_form_replays_hidden_csrf_token(auth_site):
+    attempt = await ps.login_form(f"{auth_site}/login", "admin", "labpass", timeout=3.0)
+
+    assert attempt["ok"] is True, attempt["detail"]
+    assert attempt["cookies"].get("sid") == "ok"
+    assert "token" in attempt["fields"]
+
+
+async def test_crawl_only_reaches_protected_pages_with_the_session(auth_site):
+    anonymous = await ps.crawl_site(auth_site, max_pages=5, timeout=3.0)
+    attempt = await ps.login_form(f"{auth_site}/login", "admin", "labpass", timeout=3.0)
+    authenticated = await ps.crawl_site(auth_site, max_pages=5, timeout=3.0,
+                                        cookies=attempt["cookies"])
+
+    assert not any("/app" in url for url in anonymous["query_urls"])
+    assert any("/app/other" in url for url in authenticated["query_urls"])
+
+
+async def test_pipeline_tests_authenticated_seeded_endpoint(auth_site):
+    jar = ps.parse_cookie_string("sid=ok")
+    result = await LiveAttackPipeline(
+        auth_site, cookies=jar, endpoints=[f"{auth_site}/app/items?item=1"],
+        max_points=3, timeout=3.0,
+    ).run()
+
+    titles = " ".join(finding["title"] for finding in result["findings"])
+    assert result["authenticated"] is True
+    assert "SQL injection" in titles

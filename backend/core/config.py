@@ -39,9 +39,12 @@ class Settings(BaseSettings):
     DATABASE_PATH: str = Field(default="kali_ai.db", description="SQLite database file path.")
 
     # ── Agent Limits ─────────────────────────────────────────────────
-    MAX_AGENT_ITERATIONS: int = Field(default=10)
-    MAX_TOOL_CALLS: int = Field(default=15)
-    TOOL_EXECUTION_TIMEOUT: int = Field(default=120)
+    # A real recon -> fingerprint -> vuln -> exploit chain needs ~20-40 steps;
+    # 10 iterations cut the agent off mid-recon and reported a partial run as done.
+    MAX_AGENT_ITERATIONS: int = Field(default=30)
+    MAX_TOOL_CALLS: int = Field(default=45)
+    # nmap -sV and nuclei on a large target routinely exceed two minutes.
+    TOOL_EXECUTION_TIMEOUT: int = Field(default=240)
 
     # ── Security ─────────────────────────────────────────────────────
     ALLOWED_TARGETS: str = Field(

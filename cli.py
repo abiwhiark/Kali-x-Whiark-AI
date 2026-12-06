@@ -1110,6 +1110,9 @@ async def _install_flow(raw_name: str) -> None:
         rprint(f"  [dim]{result.get('plan', {}).get('label', '')}[/dim]")
     elif result["status"] == "manual":
         rprint(f"  [yellow]{result.get('hint', '')}[/yellow]")
+    elif result["status"] == "installed_unverified":
+        rprint(f"  [yellow]{spec_id}: the installer reported success, but it is not on PATH yet.[/yellow]")
+        rprint("  [dim]Open a new terminal, or check the install path, then try again.[/dim]")
     else:
         rprint(f"  [red]{spec_id} is still missing ({result['status']}).[/red]")
         if result.get("error"):

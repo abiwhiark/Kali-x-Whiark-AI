@@ -27,6 +27,9 @@ from backend.models.schemas import (
     ToolDefinition, ToolCategory, ToolStatus, RiskLevel,
     ToolCallRequest, ToolCallResult,
 )
+from backend.services.ctf import (
+    ctf_flag_hunt_executor, ctf_web_hunt_executor,
+)
 
 # Type alias for tool executor functions
 ToolExecutor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -2348,8 +2351,164 @@ def create_registry() -> ToolRegistry:
         _executor_osint_framework,
     )
 
-    # ── Register red team exploitation tools and return ───────────────────────
+    # ── Register red team exploitation tools ──────────────────────────────────
     _register_redteam_tools(registry)
+
+    # ── CTF flag hunting (pure Python — always available, no binary needed) ────
+    registry.register(
+        ToolDefinition(
+            id="ctf_flag_hunt",
+            name="CTF Flag Hunter (local files)",
+            description=(
+                "Searches a file or directory on this machine for CTF flags — "
+                "flag{}, picoCTF{}, HTB{}, THM{}, root{} and generic PREFIX{} — "
+                "and also decodes base64, hex and ROT13 before matching. "
+                "Use it for forensics, stego, source-review and log challenges. "
+                "Reports only strings that actually matched; never invents a flag."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path to a file or directory to scan.",
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Walk subdirectories (default true).",
+                    },
+                    "max_files": {
+                        "type": "integer",
+                        "description": "Stop after this many files (default and cap: 400).",
+                    },
+                },
+                "required": ["path"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=120,
+        ),
+        ctf_flag_hunt_executor,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="ctf_web_hunt",
+            name="CTF Flag Hunter (web)",
+            description=(
+                "Probes a web challenge for flags across the usual drop points "
+                "(/flag, /flag.txt, /robots.txt, /.env, /.git/HEAD, backups, source "
+                "archives), then scans pages, HTML comments and response headers. "
+                "Decodes base64/hex/ROT13 before matching. Authorized targets only."
+            ),
+            category=ToolCategory.WEB_ANALYSIS,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Challenge URL (scheme optional).",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": "Per-request timeout in seconds (default 8).",
+                    },
+                },
+                "required": ["url"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=180,
+        ),
+        ctf_web_hunt_executor,
+    )
+
+    # ── Self-installation: inventory, gap analysis, tool installation ────────
+    registry.register(
+        ToolDefinition(
+            id="tool_inventory",
+            name="Installed Security Tools Inventory",
+            description=(
+                "Lists which security tools are really installed on this machine and which "
+                "catalogued Kali tools are missing, plus the platform and available package "
+                "managers. Use it before claiming a tool is available or unavailable."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={"type": "object", "properties": {}, "required": []},
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=60,
+        ),
+        _executor_tool_inventory,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="tool_gap_analysis",
+            name="Missing Tool Analysis",
+            description=(
+                "Given what the user asked for, returns the tools that request needs, which "
+                "of them are already installed, which are missing, and the exact install "
+                "command for each missing one. Call this before a pentest so missing tools "
+                "are offered instead of silently skipped."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "What the user asked for, e.g. 'scan this wordpress site for XSS'.",
+                    },
+                },
+                "required": ["task"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=60,
+        ),
+        _executor_tool_gap_analysis,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="tool_install",
+            name="Install Security Tool",
+            description=(
+                "Installs a security tool or package on this machine with the system package "
+                "manager (winget/choco/apt/dnf/pacman/apk/pip/go/gem/cargo). "
+                "Call it with confirm=false first: that only returns the exact command, changes "
+                "nothing, and lets you show the user what will run. Call it again with "
+                "confirm=true ONLY after the user agrees to install that tool. "
+                "It never runs sudo; when root is required it returns the command for the user "
+                "to run. Success is reported only after the binary is found again."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "tool": {
+                        "type": "string",
+                        "description": "Tool or package name, e.g. nmap, nuclei, wireshark, sqlmap.",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": (
+                            "false (default) = show the install plan only. true = actually "
+                            "install, only after the user said yes in this conversation."
+                        ),
+                    },
+                },
+                "required": ["tool"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.HIGH,
+            timeout=900,
+        ),
+        _executor_tool_install,
+    )
+
     return registry
 # Added for active exploitation after vulnerability discovery.
 # All tools require explicit user consent (authorized targets only).
@@ -3298,3 +3457,160 @@ def _register_redteam_tools(registry: "ToolRegistry") -> None:
 def create_default_registry() -> ToolRegistry:
     """Alias for create_registry() — kept for backward compatibility."""
     return create_registry()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SELF-INSTALLATION EXECUTORS
+# The agent may look at what is installed and install what it needs, but only
+# after a preview that the user has seen and agreed to.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PENDING_INSTALLS: dict[str, float] = {}
+_INSTALL_APPROVAL_TTL = 900.0
+_INSTALLS_THIS_SESSION = 0
+_MAX_INSTALLS_PER_SESSION = 10
+
+
+def _install_gate_key(tool: str) -> str:
+    """One key per tool, whatever spelling the model used."""
+    from backend.services import tool_manager as tm
+    return tm.resolve_tool_name(tool) or (tool or "").strip().lower()
+
+
+async def _executor_tool_inventory(args: dict[str, Any]) -> dict[str, Any]:
+    """Report what this machine actually has, missing entries included."""
+    from backend.services import tool_manager as tm
+
+    data = tm.inventory()
+    return {
+        "success": True,
+        "summary": tm.summarise_inventory(data),
+        "platform": data["platform"],
+        "installed_count": data["installed_count"],
+        "catalog_count": data["catalog_count"],
+        "installed": [item["id"] for item in data["catalog_installed"]],
+        "installed_paths": {item["id"]: item["path"] for item in data["catalog_installed"]},
+        "missing": data["missing"],
+        "hint": (
+            "Call tool_install with confirm=false for the exact command to install any "
+            "missing tool, then confirm=true only after the user agrees."
+            if data["catalog_missing"] else "Every catalogued tool is installed."
+        ),
+    }
+
+
+async def _executor_tool_gap_analysis(args: dict[str, Any]) -> dict[str, Any]:
+    """Which tools a request needs, which are missing, how to install them."""
+    from backend.services import tool_manager as tm
+
+    task = str(args.get("task") or args.get("query") or "").strip()
+    if not task:
+        return {"success": False, "error": "No task given. Pass the user's request as 'task'."}
+
+    report = tm.missing_for_query(task)
+    plans = {
+        tool_id: [plan.to_dict() for plan in tool_plans]
+        for tool_id, tool_plans in (report.get("plans") or {}).items()
+    }
+    manual = {}
+    for tool_id in report["missing"]:
+        if plans.get(tool_id):
+            continue
+        spec = tm.CATALOG_BY_ID.get(tool_id)
+        manual[tool_id] = (getattr(spec, "manual", "") or
+                           "no package manager on this machine provides it")
+
+    if report["missing"]:
+        next_step = (
+            "Tell the user which of these are missing and offer to install them. Use "
+            "tool_install with confirm=false to show the exact command, install only after "
+            "they agree, and continue with the tools that are already installed in the meantime."
+        )
+    else:
+        next_step = "Every tool this request needs is installed — run the assessment."
+
+    return {
+        "success": True,
+        "task": task,
+        "needed": report["needed"],
+        "installed": report["installed"],
+        "missing": report["missing"],
+        "install_plans": plans,
+        "manual_hints": manual,
+        "next_step": next_step,
+    }
+
+
+async def _executor_tool_install(args: dict[str, Any]) -> dict[str, Any]:
+    """Preview (confirm=false) or perform (confirm=true) one installation."""
+    global _INSTALLS_THIS_SESSION
+    from backend.services import tool_manager as tm
+
+    tool = str(args.get("tool") or args.get("package") or args.get("name") or "").strip()
+    if not tool:
+        return {"success": False, "status": "unknown_tool",
+                "error": "No tool name given. Pass tool='nmap' or tool='wireshark'."}
+    confirm = bool(args.get("confirm"))
+    key = _install_gate_key(tool)
+
+    if not confirm:
+        preview = await tm.install_tool(tool, confirm=False)
+        status = preview.get("status", "")
+        if status == "needs_confirmation":
+            _PENDING_INSTALLS[key] = time.monotonic()
+        plans = preview.get("plans") or []
+        if status == "already_installed":
+            message = f"{tool} is already installed at {preview.get('path', '')}."
+        elif status == "needs_confirmation":
+            commands = "; ".join(plan.get("label", "") for plan in plans)
+            message = (
+                f"Nothing was installed. Show the user this command and ask whether to install "
+                f"{tool}: {commands}. Call tool_install again with confirm=true only after they say yes."
+            )
+        elif status == "manual":
+            message = (f"{tool} cannot be installed automatically here. "
+                       f"{preview.get('hint', '')}")
+        else:
+            message = preview.get("error") or f"No install plan for {tool}."
+        return {
+            **preview,
+            "success": status in ("already_installed", "needs_confirmation"),
+            "message": message,
+        }
+
+    # confirm=true: the user must have been shown the plan first.
+    pending = _PENDING_INSTALLS.pop(key, None)
+    if pending is None or (time.monotonic() - pending) > _INSTALL_APPROVAL_TTL:
+        return {
+            "success": False,
+            "status": "confirmation_required",
+            "error": (
+                "No preview for this install. Call tool_install with confirm=false, show the "
+                "user the exact command, and only call again with confirm=true after they agree."
+            ),
+        }
+    if _INSTALLS_THIS_SESSION >= _MAX_INSTALLS_PER_SESSION:
+        return {"success": False, "status": "limit_reached",
+                "error": (f"Installed {_INSTALLS_THIS_SESSION} tools in this session. Restart the "
+                          "session to install more.")}
+
+    _INSTALLS_THIS_SESSION += 1
+    result = await tm.install_tool(tool, confirm=True)
+    status = result.get("status", "")
+    if status == "installed":
+        message = f"Installed {tool} at {result.get('path', '')}."
+    elif status == "installed_unverified":
+        message = (f"The installer for {tool} reported success but the command is not on PATH "
+                   "yet. Open a new shell, or check the install path, before using it.")
+    elif status in ("already_installed", "needs_confirmation"):
+        message = f"{tool} needs no installation."
+    elif status == "manual":
+        message = result.get("hint", "")
+    else:
+        message = result.get("error") or f"{tool} is still missing after the installer ran."
+    return {
+        **result,
+        "success": status in ("installed", "installed_unverified", "already_installed"),
+        "message": message,
+        "installs_this_session": _INSTALLS_THIS_SESSION,
+    }

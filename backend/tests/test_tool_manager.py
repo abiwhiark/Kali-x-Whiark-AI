@@ -20,13 +20,22 @@ def _resolver(mapping: dict[str, str]):
 LINUX_MANAGERS = {"apt-get": "/usr/bin/apt-get", "pip3": "/usr/bin/pip3", "go": "/usr/bin/go"}
 
 
+@pytest.fixture(autouse=True)
+def _no_install_dir_scan(request, monkeypatch):
+    """Post-install verification must never scan this machine's real disk here."""
+    if "install_dir_scan" in request.node.name:
+        return
+    monkeypatch.setattr(tm, "_search_install_dirs", lambda binaries: "")
+
+
 def test_catalog_entries_are_unique_and_well_formed():
     ids = [spec.id for spec in tm.CATALOG]
     assert len(ids) == len(set(ids))
     for spec in tm.CATALOG:
         assert spec.binaries, spec.id
         assert spec.description and spec.category
-        assert spec.apt or spec.pip or spec.go or spec.winget or spec.choco or spec.manual, spec.id
+        assert (spec.apt or spec.pip or spec.go or spec.winget or spec.choco
+                or spec.gem or spec.cargo or spec.manual), spec.id
 
 
 def test_scan_installed_only_reports_present_binaries():
@@ -192,10 +201,129 @@ async def test_install_fails_honestly_when_the_binary_stays_missing(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_install_unknown_tool_is_refused():
+async def test_install_of_an_uncatalogued_tool_is_manual_without_a_package_manager():
     result = await tm.install_tool("definitely-not-a-tool", confirm=True,
                                    resolver=_resolver({}))
+    assert result["status"] == "manual"
+    assert "package manager" in result["hint"]
+
+
+@pytest.mark.asyncio
+async def test_install_without_a_name_is_refused():
+    result = await tm.install_tool("   ", confirm=True, resolver=_resolver({}))
     assert result["status"] == "unknown_tool"
+
+
+def test_install_dir_scan_finds_a_binary_that_is_not_on_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(tm.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "missing"))
+    vendor = tmp_path / "Wireshark"
+    vendor.mkdir()
+    (vendor / "tshark.exe").write_text("")
+    found = tm._search_install_dirs(["tshark"])
+    assert found.endswith("tshark.exe")
+    assert tm._search_install_dirs(["definitely-not-installed"]) == ""
+
+
+def test_catalog_covers_a_wide_slice_of_kali_tools():
+    for tool_id in ("nmap", "nuclei", "sqlmap", "hydra", "searchsploit", "kerbrute",
+                    "gitleaks", "volatility3", "wafw00f", "testssl", "evil-winrm",
+                    "sleuthkit", "ghidra", "sslyze", "httpx", "katana", "bettercap"):
+        assert tool_id in tm.CATALOG_BY_ID, tool_id
+    assert len(tm.CATALOG) > 100
+
+
+def test_installing_wireshark_maps_to_the_package_that_ships_tshark():
+    assert tm.resolve_tool_name("wireshark") == "tshark"
+    spec = tm.CATALOG_BY_ID["tshark"]
+    assert spec.winget == "WiresharkFoundation.Wireshark"
+    assert "tshark" in spec.binaries
+
+
+def test_search_catalog_finds_tools_by_purpose():
+    ids = {spec.id for spec in tm.search_catalog("screenshot every host")}
+    assert "gowitness" in ids
+    assert tm.search_catalog("") == []
+
+
+def test_generic_plan_installs_an_uncatalogued_package(monkeypatch):
+    monkeypatch.setattr(tm.sys, "platform", "win32")
+    monkeypatch.setattr(tm, "_is_elevated", lambda: False)
+    plans = tm.plan_install("some-new-tool", _resolver({"winget": r"C:\winget.exe"}))
+    assert plans and plans[0].manager == "winget"
+    assert plans[0].command[-1] == "some-new-tool"
+    assert plans[0].needs_root is False
+
+
+def test_generic_plan_needs_root_on_linux(monkeypatch):
+    monkeypatch.setattr(tm.sys, "platform", "linux")
+    monkeypatch.setattr(tm, "_is_elevated", lambda: False)
+    plans = tm.plan_install("some-new-tool", _resolver({"apt-get": "/usr/bin/apt-get"}))
+    assert plans[0].manager == "apt"
+    assert plans[0].needs_root is True
+
+
+def test_generic_plan_refuses_shell_metacharacters(monkeypatch):
+    monkeypatch.setattr(tm.sys, "platform", "linux")
+    plans = tm.plan_install("nmap; rm -rf /", _resolver({"apt-get": "/usr/bin/apt-get"}))
+    assert plans == []
+    plans = tm.plan_install("--force", _resolver({"apt-get": "/usr/bin/apt-get"}))
+    assert plans == []
+
+
+@pytest.mark.asyncio
+async def test_generic_install_preview_runs_nothing(monkeypatch):
+    monkeypatch.setattr(tm.sys, "platform", "linux")
+    monkeypatch.setattr(tm, "_is_elevated", lambda: True)
+    calls: list[list[str]] = []
+
+    async def _exec(command, timeout):
+        calls.append(command)
+        return 0, "", ""
+
+    result = await tm.install_tool(
+        "some-new-tool", confirm=False,
+        resolver=_resolver({"apt-get": "/usr/bin/apt-get"}), exec_fn=_exec,
+    )
+    assert result["status"] == "needs_confirmation"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_generic_install_succeeds_only_when_the_binary_appears(monkeypatch):
+    monkeypatch.setattr(tm.sys, "platform", "linux")
+    monkeypatch.setattr(tm, "_is_elevated", lambda: True)
+    state = {"apt-get": "/usr/bin/apt-get"}
+
+    def resolver(binary: str):
+        return state.get(binary)
+
+    async def _exec(command, timeout):
+        state["some-new-tool"] = "/usr/bin/some-new-tool"
+        return 0, "done", ""
+
+    result = await tm.install_tool("some-new-tool", confirm=True,
+                                   resolver=resolver, exec_fn=_exec)
+    assert result["status"] == "installed"
+    assert result["path"] == "/usr/bin/some-new-tool"
+
+
+@pytest.mark.asyncio
+async def test_generic_install_never_claims_unverified_success(monkeypatch):
+    monkeypatch.setattr(tm.sys, "platform", "linux")
+    monkeypatch.setattr(tm, "_is_elevated", lambda: True)
+
+    async def _exec(command, timeout):
+        return 0, "Successfully installed", ""
+
+    result = await tm.install_tool(
+        "some-new-tool", confirm=True,
+        resolver=_resolver({"apt-get": "/usr/bin/apt-get"}), exec_fn=_exec,
+    )
+    assert result["status"] == "installed_unverified"
+    assert result["error"] == ""
 
 
 def test_install_plan_for_uninstallable_tool_is_manual(monkeypatch):

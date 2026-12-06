@@ -8,9 +8,9 @@ from backend.core.config import Settings, get_settings
 def test_settings_defaults():
     settings = Settings(_env_file=None)
     assert settings.GEMINI_MODEL in ("gemini-3-flash-preview", "gemini-2.0-flash", "gemini-2.5-flash")
-    assert settings.MAX_AGENT_ITERATIONS == 10
-    assert settings.MAX_TOOL_CALLS == 15
-    assert settings.TOOL_EXECUTION_TIMEOUT == 120
+    assert settings.MAX_AGENT_ITERATIONS == 30
+    assert settings.MAX_TOOL_CALLS == 45
+    assert settings.TOOL_EXECUTION_TIMEOUT == 240
     assert settings.DATABASE_PATH == "kali_ai.db"
 
 

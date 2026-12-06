@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import shutil
 import sys
 import time
@@ -52,6 +53,8 @@ class ToolSpec:
     apt: str = ""
     pip: str = ""
     go: str = ""
+    gem: str = ""
+    cargo: str = ""
     winget: str = ""
     choco: str = ""
     manual: str = ""
@@ -155,6 +158,139 @@ CATALOG: tuple[ToolSpec, ...] = (
              apt="binutils", choco="binutils"),
     ToolSpec("steghide", ("steghide",), "Steganography", "Forensics", apt="steghide"),
 
+    # ── DNS / recon (extended) ──────────────────────────────────────────────
+    ToolSpec("dnsenum", ("dnsenum",), "DNS records, zone transfer and brute force", "Recon",
+             apt="dnsenum"),
+    ToolSpec("dnsx", ("dnsx",), "Fast DNS resolver and probe", "Recon", apt="dnsx",
+             go="github.com/projectdiscovery/dnsx/cmd/dnsx@latest"),
+    ToolSpec("assetfinder", ("assetfinder",), "Related domains and subdomains", "Recon",
+             apt="assetfinder", go="github.com/tomnomnom/assetfinder@latest"),
+    ToolSpec("findomain", ("findomain",), "Subdomain discovery from certificate feeds", "Recon",
+             apt="findomain"),
+    ToolSpec("httpx", ("httpx",), "HTTP probe: status, title, tech, TLS, CDN", "Recon",
+             apt="httpx-toolkit", go="github.com/projectdiscovery/httpx/cmd/httpx@latest"),
+    ToolSpec("naabu", ("naabu",), "Fast SYN/CONNECT port scanner", "Recon", apt="naabu",
+             go="github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"),
+    ToolSpec("hping3", ("hping3",), "Custom TCP/IP packets, firewall testing", "Recon",
+             apt="hping3"),
+    ToolSpec("zmap", ("zmap",), "Single-packet internet-wide scanner", "Recon", apt="zmap"),
+
+    # ── pivoting / traffic ──────────────────────────────────────────────────
+    ToolSpec("proxychains", ("proxychains4", "proxychains"), "Route any tool through proxies",
+             "Utility", apt="proxychains4"),
+    ToolSpec("chisel", ("chisel",), "HTTP tunnelling for pivoting", "Utility",
+             go="github.com/jpillora/chisel@latest"),
+    ToolSpec("sshuttle", ("sshuttle",), "Transparent VPN-like proxy over SSH", "Utility",
+             apt="sshuttle", pip="sshuttle"),
+    ToolSpec("bettercap", ("bettercap",), "MITM, ARP/DNS spoofing and network recon", "Exploit",
+             apt="bettercap"),
+    ToolSpec("ettercap", ("ettercap",), "Classic MITM and protocol dissection", "Exploit",
+             apt="ettercap-text-only"),
+    ToolSpec("dsniff", ("arpspoof", "dnsspoof"), "ARP/DNS spoofing toolkit", "Exploit",
+             apt="dsniff"),
+
+    # ── web (extended) ──────────────────────────────────────────────────────
+    ToolSpec("wafw00f", ("wafw00f",), "Detect and fingerprint web application firewalls",
+             "Web", apt="wafw00f", pip="wafw00f"),
+    ToolSpec("dirsearch", ("dirsearch",), "Web path brute-forcer", "Web", pip="dirsearch"),
+    ToolSpec("arjun", ("arjun",), "HTTP parameter discovery", "Web", pip="arjun"),
+    ToolSpec("katana", ("katana",), "Crawler that finds endpoints and parameters", "Web",
+             apt="katana", go="github.com/projectdiscovery/katana/cmd/katana@latest"),
+    ToolSpec("gau", ("gau",), "Known URLs from AlienVault, Wayback, Common Crawl", "Web",
+             apt="gau", go="github.com/lc/gau/v2/cmd/gau@latest"),
+    ToolSpec("waybackurls", ("waybackurls",), "Archived URLs for one host", "Web",
+             go="github.com/tomnomnom/waybackurls@latest"),
+    ToolSpec("gowitness", ("gowitness",), "Headless screenshots of every host found", "Web",
+             go="github.com/sensepost/gowitness@latest"),
+    ToolSpec("eyewitness", ("eyewitness",), "Screenshot and report web targets", "Web",
+             apt="eyewitness"),
+    ToolSpec("testssl", ("testssl.sh", "testssl"), "Deep TLS/SSL configuration audit", "SSL",
+             apt="testssl.sh"),
+    ToolSpec("sslscan", ("sslscan",), "Fast SSL cipher and protocol enumeration", "SSL",
+             apt="sslscan"),
+    ToolSpec("sslyze", ("sslyze",), "TLS audit: Heartbleed, ROBOT, weak ciphers", "SSL",
+             pip="sslyze"),
+    ToolSpec("joomscan", ("joomscan",), "Joomla vulnerability scanner", "Web", apt="joomscan"),
+    ToolSpec("droopescan", ("droopescan",), "Drupal/SilverStripe/WordPress scanner", "Web",
+             pip="droopescan"),
+    ToolSpec("wapiti", ("wapiti",), "Black-box web application scanner", "Web",
+             apt="wapiti", pip="wapiti3"),
+    ToolSpec("wfuzz", ("wfuzz", "Wfuzz"), "Web fuzzer for paths, parameters and auth", "Web",
+             apt="wfuzz", pip="wfuzz"),
+
+    # ── payload / exploit discovery ─────────────────────────────────────────
+    ToolSpec("searchsploit", ("searchsploit",), "Offline Exploit-DB search", "Exploit",
+             apt="exploitdb"),
+    ToolSpec("ghauri", ("ghauri",), "SQL injection scanner/exploiter (sqlmap alternative)",
+             "Exploit", pip="ghauri"),
+    ToolSpec("kerbrute", ("kerbrute",), "Kerberos user enumeration and spraying", "Exploit",
+             go="github.com/ropnop/kerbrute@latest"),
+    ToolSpec("certipy", ("certipy", "certipy-ad"), "AD Certificate Services abuse", "Exploit",
+             pip="certipy-ad"),
+    ToolSpec("evil-winrm", ("evil-winrm",), "WinRM shell for Windows hosts", "Exploit",
+             gem="evil-winrm"),
+    ToolSpec("smbmap", ("smbmap",), "SMB share permissions across hosts", "Windows/AD",
+             apt="smbmap"),
+    ToolSpec("rpcclient", ("rpcclient",), "MS-RPC enumeration", "Windows/AD",
+             apt="samba-common-bin"),
+    ToolSpec("xfreerdp", ("xfreerdp", "xfreerdp3"), "RDP client for checked credentials",
+             "Windows/AD", apt="freerdp3-x11"),
+
+    # ── credentials (extended) ──────────────────────────────────────────────
+    ToolSpec("ncrack", ("ncrack",), "Network authentication cracking", "Credentials",
+             apt="ncrack"),
+    ToolSpec("patator", ("patator",), "Multi-protocol brute forcer", "Credentials",
+             apt="patator", pip="patator"),
+    ToolSpec("crunch", ("crunch",), "Wordlist generator", "Credentials", apt="crunch"),
+    ToolSpec("cewl", ("cewl",), "Wordlist from words on a target site", "Credentials",
+             apt="cewl"),
+    ToolSpec("hashid", ("hashid",), "Identify a hash type", "Credentials", pip="hashid"),
+    ToolSpec("wifite", ("wifite",), "Automated Wi-Fi attack tool", "Credentials",
+             apt="wifite"),
+    ToolSpec("reaver", ("reaver",), "WPS PIN attack", "Credentials", apt="reaver"),
+    ToolSpec("kismet", ("kismet",), "Wireless detector, sniffer and IDS", "Credentials",
+             apt="kismet"),
+    ToolSpec("mdk4", ("mdk4",), "Wi-Fi denial-of-service testing", "Credentials", apt="mdk4"),
+
+    # ── service enumeration ─────────────────────────────────────────────────
+    ToolSpec("onesixtyone", ("onesixtyone",), "Fast SNMP community string scanner",
+             "Windows/AD", apt="onesixtyone"),
+    ToolSpec("smtp-user-enum", ("smtp-user-enum",), "SMTP user enumeration", "Windows/AD",
+             apt="smtp-user-enum"),
+    ToolSpec("ssh-audit", ("ssh-audit",), "SSH server configuration audit", "Windows/AD",
+             pip="ssh-audit"),
+
+    # ── source / secret analysis ────────────────────────────────────────────
+    ToolSpec("gitleaks", ("gitleaks",), "Hard-coded secrets in git repositories", "Forensics",
+             apt="gitleaks", go="github.com/gitleaks/gitleaks/v8@latest"),
+    ToolSpec("trufflehog", ("trufflehog",), "Verified secret discovery", "Forensics",
+             apt="trufflehog", go="github.com/trufflesecurity/trufflehog/v3@latest"),
+    ToolSpec("checksec", ("checksec",), "Binary hardening: NX, PIE, canary, RELRO", "Forensics",
+             apt="checksec"),
+
+    # ── binary / forensics (extended) ───────────────────────────────────────
+    ToolSpec("rizin", ("rizin", "rz-bin"), "Reverse engineering framework (radare2 fork)",
+             "Forensics", apt="rizin"),
+    ToolSpec("ghidra", ("ghidra", "analyzeHeadless"), "NSA decompiler and analyser", "Forensics",
+             apt="ghidra"),
+    ToolSpec("ropper", ("ropper",), "ROP gadget finder and chain builder", "Forensics",
+             pip="ropper"),
+    ToolSpec("ropgadget", ("ROPgadget", "ropgadget"), "ROP/JOP gadget search", "Forensics",
+             pip="ROPgadget"),
+    ToolSpec("volatility3", ("vol", "volatility3", "vol.py"), "Memory forensics framework",
+             "Forensics", pip="volatility3"),
+    ToolSpec("zsteg", ("zsteg",), "LSB steganography in PNG/BMP", "Forensics", gem="zsteg"),
+    ToolSpec("foremost", ("foremost",), "Carve files from disk images", "Forensics",
+             apt="foremost"),
+    ToolSpec("scalpel", ("scalpel",), "Fast file carver", "Forensics", apt="scalpel"),
+    ToolSpec("bulk-extractor", ("bulk_extractor",), "Extract emails, URLs, cards from images",
+             "Forensics", apt="bulk-extractor"),
+    ToolSpec("sleuthkit", ("fls", "mmls", "icat"), "Filesystem forensics toolkit", "Forensics",
+             apt="sleuthkit"),
+    ToolSpec("fcrackzip", ("fcrackzip",), "ZIP password cracking", "Credentials",
+             apt="fcrackzip"),
+    ToolSpec("pdfcrack", ("pdfcrack",), "PDF password cracking", "Credentials", apt="pdfcrack"),
+
     # ── runtime / plumbing ──────────────────────────────────────────────────
     ToolSpec("python3", ("python3", "python"), "Python runtime", "Runtime",
              apt="python3", winget="Python.Python.3.12", choco="python"),
@@ -187,6 +323,12 @@ ALIASES = {
     "impacket-smbclient": "impacket",
     "wireshark": "tshark", "tcpflow": "tcpdump",
     "dnsutils": "dig",
+    "exploitdb": "searchsploit", "volatility": "volatility3", "vol": "volatility3",
+    "testssl.sh": "testssl", "arpspoof": "dsniff", "dnsspoof": "dsniff",
+    "certipy-ad": "certipy", "httpx-toolkit": "httpx", "rz-bin": "rizin",
+    "samba-common-bin": "rpcclient", "freerdp3-x11": "xfreerdp",
+    "proxychains4": "proxychains", "bulk_extractor": "bulk-extractor",
+    "ettercap-text-only": "ettercap", "wapiti3": "wapiti",
 }
 
 # What a request needs. Matching is on whole words/phrases in the request.
@@ -238,6 +380,70 @@ QUERY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "steghide": ("steganography", "steghide", "hidden in image"),
     "strings": ("strings", "extract strings"),
     "mitmproxy": ("mitm", "intercept traffic", "mitmproxy"),
+    "dnsenum": ("dnsenum", "zone transfer enum"),
+    "dnsx": ("dnsx",),
+    "assetfinder": ("assetfinder", "related domains"),
+    "findomain": ("findomain",),
+    "httpx": ("httpx", "probe http", "http probe"),
+    "naabu": ("naabu", "fast port scan"),
+    "hping3": ("hping", "craft packet", "firewall test"),
+    "zmap": ("zmap",),
+    "proxychains": ("proxychains", "pivot through proxy"),
+    "chisel": ("chisel", "pivot", "tunnel through http"),
+    "sshuttle": ("sshuttle", "tunnel over ssh"),
+    "bettercap": ("bettercap", "mitm", "arp spoof"),
+    "ettercap": ("ettercap", "man in the middle"),
+    "dsniff": ("dsniff", "dns spoof", "arp spoofing"),
+    "wafw00f": ("waf", "wafw00f", "firewall detection"),
+    "dirsearch": ("dirsearch", "brute force directories"),
+    "arjun": ("arjun", "parameter discovery", "hidden parameters"),
+    "katana": ("katana", "crawl", "crawler", "spider"),
+    "gau": ("gau", "archived urls", "wayback"),
+    "waybackurls": ("waybackurls", "wayback machine urls"),
+    "gowitness": ("gowitness", "screenshots of hosts"),
+    "eyewitness": ("eyewitness", "screenshot the site"),
+    "testssl": ("testssl", "tls audit", "cipher audit"),
+    "sslscan": ("sslscan", "ssl ciphers"),
+    "sslyze": ("sslyze", "heartbleed", "robot attack"),
+    "joomscan": ("joomla", "joomscan"),
+    "droopescan": ("drupal", "droopescan", "silverstripe"),
+    "wapiti": ("wapiti",),
+    "wfuzz": ("wfuzz", "web fuzz"),
+    "searchsploit": ("searchsploit", "exploit-db", "exploit db", "public exploit"),
+    "ghauri": ("ghauri",),
+    "kerbrute": ("kerbrute", "kerberos spray", "as-rep"),
+    "certipy": ("certipy", "adcs", "certificate template"),
+    "evil-winrm": ("evil-winrm", "winrm shell"),
+    "smbmap": ("smbmap", "share permissions"),
+    "rpcclient": ("rpcclient", "rpc enum"),
+    "xfreerdp": ("rdp client", "xfreerdp", "remote desktop login"),
+    "ncrack": ("ncrack",),
+    "patator": ("patator",),
+    "crunch": ("crunch", "wordlist generator"),
+    "cewl": ("cewl", "wordlist from site"),
+    "hashid": ("hashid", "identify hash"),
+    "wifite": ("wifite",),
+    "reaver": ("reaver", "wps pin"),
+    "kismet": ("kismet",),
+    "mdk4": ("mdk4", "wifi deauth"),
+    "onesixtyone": ("onesixtyone", "snmp community"),
+    "smtp-user-enum": ("smtp user enum", "smtp enumeration"),
+    "ssh-audit": ("ssh-audit", "ssh config audit"),
+    "gitleaks": ("gitleaks", "secrets in git", "leaked key"),
+    "trufflehog": ("trufflehog", "verified secret"),
+    "checksec": ("checksec", "pie", "nx enabled", "relro"),
+    "rizin": ("rizin",),
+    "ghidra": ("ghidra", "decompile"),
+    "ropper": ("ropper", "gadget"),
+    "ropgadget": ("ropgadget", "rop chain"),
+    "volatility3": ("volatility", "memory dump", "memory forensics"),
+    "zsteg": ("zsteg", "lsb", "stego png"),
+    "foremost": ("foremost", "carve"),
+    "scalpel": ("scalpel",),
+    "bulk-extractor": ("bulk extractor", "bulk_extractor"),
+    "sleuthkit": ("sleuthkit", "mmls", "fls", "disk image"),
+    "fcrackzip": ("zip password", "fcrackzip", "crack zip"),
+    "pdfcrack": ("pdf password", "pdfcrack"),
     "docker": ("docker", "container lab"),
     "go": ("go install", "golang"),
     "git": ("git clone", "clone repo"),
@@ -338,6 +544,58 @@ def tool_path(spec: ToolSpec, resolver: Resolver | None = None) -> str:
         path = resolve(binary)
         if path:
             return path
+    return ""
+
+
+def _search_install_dirs(binaries: Iterable[str]) -> str:
+    """Look for a binary in the usual install roots when it is not on PATH.
+
+    winget/choco installs (Wireshark, Nmap, Burp, ...) often land in a directory
+    that only appears on PATH after a new shell or a reboot. Without this, a real
+    install would be reported as a failure. Only used to verify an install that
+    just ran — never to decide whether a tool exists up front.
+    """
+    roots: list[str] = []
+    if sys.platform.startswith("win"):
+        local = os.environ.get("LOCALAPPDATA", "")
+        program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        roots = [
+            os.path.join(local, "Programs") if local else "",
+            os.path.join(local, "Microsoft", "WinGet", "Packages") if local else "",
+            r"C:\ProgramData\chocolatey\bin",
+            program_files,
+            program_files_x86,
+            program_files + r"\Wireshark" if program_files else "",
+            program_files + r"\Nmap" if program_files else "",
+        ]
+    else:
+        roots = [os.path.expanduser("~/.local/bin"), "/usr/local/bin", "/opt"]
+
+    names = [name for name in binaries if name]
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for name in names:
+            for candidate in (name, f"{name}.exe"):
+                direct = os.path.join(root, candidate)
+                if os.path.isfile(direct):
+                    return direct
+        try:
+            entries = os.listdir(root)[:400]
+        except OSError:
+            continue
+        for entry in entries:
+            vendor = os.path.join(root, entry)
+            if not os.path.isdir(vendor):
+                continue
+            for sub in ("", "bin"):
+                base = os.path.join(vendor, sub) if sub else vendor
+                for name in names:
+                    for candidate in (name, f"{name}.exe"):
+                        found = os.path.join(base, candidate)
+                        if os.path.isfile(found):
+                            return found
     return ""
 
 
@@ -496,13 +754,49 @@ class InstallPlan:
                 "needs_root": self.needs_root, "label": self.label}
 
 
+def _generic_plans(package: str, info: PlatformInfo) -> list[InstallPlan]:
+    """Install commands for a package that is not in the catalog.
+
+    Lets "install <anything>" work for tools we never catalogued. The name is
+    validated and passed as one argv element, so it can never become shell syntax.
+    """
+    name = (package or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._+-]{0,63}", name):
+        return []
+    plans: list[InstallPlan] = []
+    if info.os == "windows":
+        if "winget" in info.managers:
+            plans.append(InstallPlan(
+                "winget",
+                ["winget", "install", "--accept-package-agreements",
+                 "--accept-source-agreements", name],
+                False, f"winget install {name}",
+            ))
+        if "choco" in info.managers:
+            plans.append(InstallPlan("choco", ["choco", "install", "-y", name], False,
+                                     f"choco install {name}"))
+        return plans
+    if "apt" in info.managers:
+        plans.append(InstallPlan("apt", ["apt-get", "install", "-y", name],
+                                 not info.elevated, f"apt-get install {name}"))
+    for manager, command in (
+        ("dnf", ["dnf", "install", "-y", name]),
+        ("pacman", ["pacman", "-S", "--noconfirm", name]),
+        ("apk", ["apk", "add", name]),
+    ):
+        if manager in info.managers:
+            plans.append(InstallPlan(manager, command, not info.elevated,
+                                     f"{manager} install {name}"))
+    return plans
+
+
 def plan_install(tool_id: str, resolver: Resolver | None = None) -> list[InstallPlan]:
     """Every way this machine could install the tool, best first."""
     resolver = resolver or shutil.which
+    info = detect_platform(resolver)
     spec = CATALOG_BY_ID.get(resolve_tool_name(tool_id))
     if spec is None:
-        return []
-    info = detect_platform(resolver)
+        return _generic_plans(tool_id, info)
     plans: list[InstallPlan] = []
 
     if info.os == "windows":
@@ -544,6 +838,12 @@ def plan_install(tool_id: str, resolver: Resolver | None = None) -> list[Install
     if "go" in info.managers and spec.go:
         plans.append(InstallPlan("go", ["go", "install", spec.go], False,
                                  f"go install {spec.go}"))
+    if "gem" in info.managers and spec.gem:
+        plans.append(InstallPlan("gem", ["gem", "install", spec.gem], False,
+                                 f"gem install {spec.gem}"))
+    if "cargo" in info.managers and spec.cargo:
+        plans.append(InstallPlan("cargo", ["cargo", "install", spec.cargo], False,
+                                 f"cargo install {spec.cargo}"))
     return plans
 
 
@@ -582,6 +882,98 @@ async def _default_exec(command: list[str], timeout: int) -> tuple[int, str, str
             out.decode("utf-8", errors="replace"), "")
 
 
+def search_catalog(query: str, limit: int = 12) -> list[ToolSpec]:
+    """Catalog entries matching a word or phrase (id, description, category)."""
+    words = [word for word in re.split(r"[^a-z0-9.-]+", (query or "").lower()) if len(word) > 2]
+    if not words:
+        return []
+    scored: list[tuple[int, ToolSpec]] = []
+    for spec in CATALOG:
+        haystack = f"{spec.id} {spec.category} {spec.description} {' '.join(spec.binaries)}".lower()
+        hits = sum(1 for word in words if word in haystack)
+        if hits:
+            scored.append((hits, spec))
+    scored.sort(key=lambda item: -item[0])
+    return [spec for _hits, spec in scored[:limit]]
+
+
+async def _install_generic(
+    package: str,
+    *,
+    confirm: bool,
+    resolve: Resolver,
+    execute: ExecFn,
+    timeout: int,
+) -> dict[str, Any]:
+    """Install a package that has no catalog entry ("install <anything>")."""
+    name = (package or "").strip()
+    if not name:
+        return {"status": "unknown_tool", "tool": name, "error": "no tool name given"}
+
+    def _find() -> str | None:
+        found = resolve(name)
+        if not found and sys.platform.startswith("win"):
+            found = resolve(f"{name}.exe")
+        return found
+
+    existing = _find() or _search_install_dirs([name])
+    if existing:
+        return {"status": "already_installed", "tool": name, "path": existing,
+                "on_path": bool(_find())}
+
+    plans = _generic_plans(name, detect_platform(resolve))
+    if not plans:
+        return {"status": "manual", "tool": name, "plans": [],
+                "hint": (f"No package manager on this machine can install {name!r}. "
+                         "On Windows, Linux-only tools need WSL or a Kali VM.")}
+    if not confirm:
+        return {"status": "needs_confirmation", "tool": name,
+                "plans": [plan.to_dict() for plan in plans], "hint": ""}
+
+    runnable = [plan for plan in plans if not plan.needs_root]
+    if not runnable:
+        plan = plans[0]
+        return {"status": "manual", "tool": name,
+                "hint": ("This needs root and I will not run sudo for you. Run it yourself: "
+                         f"sudo {' '.join(plan.command)}"),
+                "plans": [plan.to_dict() for plan in plans]}
+
+    plan = runnable[0]
+    started = time.monotonic()
+    exit_code, stdout, stderr = await execute(plan.command, timeout)
+    duration = round(time.monotonic() - started, 1)
+    output = (stdout or stderr or "").strip()
+
+    verified = _find() or _search_install_dirs([name])
+    if verified:
+        status = "installed"
+    elif exit_code == -9:
+        status = "timeout"
+    elif exit_code == 0:
+        # The installer said it worked, but the binary is not on PATH yet. Never
+        # report a success we did not verify.
+        status = "installed_unverified"
+    else:
+        status = "failed"
+
+    return {
+        "status": status,
+        "tool": name,
+        "plan": plan.to_dict(),
+        "backup_plans": [item.to_dict() for item in plans if item is not plan],
+        "exit_code": exit_code,
+        "duration": duration,
+        "output_tail": output[-1200:],
+        "path": verified or "",
+        "hint": "" if status == "installed" else (
+            "The installer reported success but the command is not on PATH yet. "
+            "Open a new shell, or check where the package installed its binary."
+            if status == "installed_unverified" else ""),
+        "error": "" if status in ("installed", "installed_unverified") else (
+            output[-300:] or f"installer exited {exit_code} and {name} is still missing"),
+    }
+
+
 async def install_tool(
     tool_id: str,
     confirm: bool = False,
@@ -600,16 +992,27 @@ async def install_tool(
     """
     resolve = resolver or shutil.which
     execute = exec_fn or _default_exec
-    tool_id = resolve_tool_name(tool_id)
+    requested = (tool_id or "").strip()
+    tool_id = resolve_tool_name(requested)
 
     spec = CATALOG_BY_ID.get(tool_id)
     if spec is None:
-        return {"status": "unknown_tool", "tool": tool_id,
-                "error": f"no catalog entry for {tool_id!r}"}
+        return await _install_generic(requested, confirm=confirm, resolve=resolve,
+                                      execute=execute, timeout=timeout)
 
     existing = tool_path(spec, resolve)
     if existing:
-        return {"status": "already_installed", "tool": tool_id, "path": existing}
+        return {"status": "already_installed", "tool": tool_id, "path": existing,
+                "on_path": True}
+
+    # Installed by winget/choco/MSI, but its directory is not on PATH yet: do not
+    # reinstall it, say where it is.
+    off_path = _search_install_dirs(spec.binaries)
+    if off_path:
+        return {"status": "already_installed", "tool": tool_id, "path": off_path,
+                "on_path": False,
+                "hint": (f"{spec.id} is installed at {off_path}, which is not on PATH yet. "
+                         "Open a new shell (or reboot) before running it.")}
 
     plans = plan_install(tool_id, resolver=resolve)
     if not plans:
@@ -636,7 +1039,8 @@ async def install_tool(
     duration = round(time.monotonic() - started, 1)
     output = (stdout or stderr or "").strip()
 
-    verified = tool_path(CATALOG_BY_ID[tool_id], resolve)
+    verified = tool_path(CATALOG_BY_ID[tool_id], resolve) or _search_install_dirs(
+        CATALOG_BY_ID[tool_id].binaries)
     if verified:
         status = "installed"
     elif exit_code == -9:
@@ -644,6 +1048,7 @@ async def install_tool(
     else:
         status = "failed"
 
+    on_path = bool(tool_path(spec, resolve))
     return {
         "status": status,
         "tool": tool_id,
@@ -653,7 +1058,11 @@ async def install_tool(
         "duration": duration,
         "output_tail": output[-1200:],
         "path": verified,
-        "hint": spec.manual,
+        "on_path": on_path,
+        "hint": spec.manual if (status == "installed" and on_path) else (
+            f"Installed at {verified}. That directory is not on PATH yet — open a new shell "
+            "(or reboot) before the tool can be executed."
+            if status == "installed" else spec.manual),
         "error": "" if status == "installed" else (
             output[-300:] or f"installer exited {exit_code} and {spec.binaries[0]} is still missing"),
     }

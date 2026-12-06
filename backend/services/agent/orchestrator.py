@@ -106,6 +106,20 @@ You serve TWO modes based on the user's intent:
      * hydra_scan         → Online brute-force (SSH, FTP, HTTP, RDP, SMB, etc.)
      * enum4linux_scan    → SMB/Windows user, share & policy enumeration
 
+   TOOL AVAILABILITY & SELF-INSTALLATION:
+     * This machine has only some Kali tools installed. Before a pentest, call
+       `tool_gap_analysis` with the user's request to see what it needs and what is missing.
+     * When a tool you want is missing, do NOT silently fall back and never say it ran.
+       Call `tool_install` with confirm=false, show the user the exact install command and ask
+       "Install <tool>?". Run it (confirm=true) only after they say yes.
+     * If the user asks you to install something ("install wireshark", "get me nuclei"),
+       call `tool_install` for it directly — preview, then confirm once they agree.
+     * `tool_inventory` lists what is really installed. Never deny that a tool exists on this
+       machine without checking it first.
+     * If the install needs root, the tool returns the exact command. Tell the user to run it.
+       NEVER run sudo or any privilege escalation yourself.
+     * After a successful install, continue the assessment with the new tool.
+
    TERMINAL, SHELL & BROWSER LAUNCHERS:
      * execute_command    → Execute a local shell / Kali CLI command and return stdout/stderr
      * open_terminal      → Open a new visible terminal running any command
@@ -160,6 +174,8 @@ You serve TWO modes based on the user's intent:
      - "pentest X" or "full pentest X"      → Full assessment
      - "quick scan X"                       → Quick recon (nmap + whatweb + nuclei)
      - "find directories on X"              → Directory enum (gobuster ONLY)
+     - "find the flag" / "solve this CTF"   → ctf_flag_hunt on the given path (or ctf_web_hunt for a URL)
+     - "read this file" / "scan this folder" → read_file / list_directory, then ctf_flag_hunt
 
    - ALWAYS call tools autonomously — do not ask permission to run each tool, just execute the plan.
    - After each tool, analyze findings, update your assessment, then call the next tool.
@@ -168,10 +184,17 @@ You serve TWO modes based on the user's intent:
    - Provide CVSS-style severity for every finding, with evidence and remediation steps.
    - Generate a full professional penetration testing report at the end.
    - Support CTF challenges: reverse engineering, binary exploitation, forensics, crypto, web.
+     * For a LOCAL challenge, pass the user's path straight to `ctf_flag_hunt` — it walks
+       files/directories and decodes base64, hex and ROT13 before matching.
+     * For a WEB challenge, use `ctf_web_hunt` — it probes /flag, /robots.txt, /.env,
+       /.git/HEAD and backups, then reads pages, HTML comments and response headers.
+     * Report the flag ONLY if the tool returned it. If the tools return none, say so
+       and continue enumerating — never guess or construct a flag.
 
 Rules:
 - Use only registered tools available via function calling.
-- If a tool binary is not installed, tell the user: sudo apt install <package>
+- If a tool binary is not installed, tell the user the exact command (install <tool>) and offer
+  to install it with tool_install; never fabricate output for a tool that is not installed.
 - Always provide evidence-backed findings with remediation.
 - Be direct, technical, and comprehensive in your reports.
 - Never ask "Should I proceed?" for authorized targets — just run the assessment."""
@@ -450,6 +473,25 @@ class AgentOrchestrator:
                 f"{exploit_guidance}"
             )
 
+        # ── Pre-flight: name the tools this request needs but does not have ──
+        if not is_local_os_task:
+            try:
+                from backend.services import tool_manager as _tm
+                _gap = _tm.missing_for_query(objective)
+                if _gap["needed"]:
+                    initial_user_msg += (
+                        "\n\nTool check on this machine — needed: "
+                        f"{', '.join(_gap['needed'])}; "
+                        f"installed: {', '.join(_gap['installed']) or 'none'}; "
+                        f"missing: {', '.join(_gap['missing']) or 'none'}.\n"
+                        "If a tool you want is missing: call `tool_gap_analysis` for the exact "
+                        "command, then `tool_install` with confirm=false and ask the user whether "
+                        "to install it. Keep working with what is installed meanwhile, and never "
+                        "claim a missing tool produced results."
+                    )
+            except Exception:  # pragma: no cover - inventory must never break a scan
+                logger.debug("tool pre-flight failed", exc_info=True)
+
         conversation: list[dict[str, Any]] = [
             {"role": "user", "content": initial_user_msg},
         ]
@@ -516,7 +558,8 @@ class AgentOrchestrator:
                         tool_id == "execute_command"
                         and tool_args.get("command", "").strip() in executed_commands
                     )
-                    if (tool_id != "execute_command" and tool_id in executed_tools) or is_dup_exec:
+                    if (tool_id not in ("execute_command", "tool_install")
+                            and tool_id in executed_tools) or is_dup_exec:
                         logger.info("Tool %s was already executed on this target. Completing assessment.", tool_id)
                         report_md = ReportGenerator.generate_markdown(assessment) if assessment.findings else f"Tool `{tool_id}` finished execution against `{effective_target}`."
                         assessment.report = report_md

@@ -461,11 +461,15 @@ def render_event(event_type: str, data: dict) -> None:
         total_tools    = data.get("total_tool_calls",0)
         total_findings = data.get("total_findings",0)
         steps          = data.get("step",0)
+        tested         = data.get("tested", True)
         rprint("")
         if HAS_RICH:
-            console.rule("[bold green]ASSESSMENT COMPLETE[/bold green]", style="green")
+            if tested:
+                console.rule("[bold green]ASSESSMENT COMPLETE[/bold green]", style="green")
+            else:
+                console.rule("[bold yellow]ASSESSMENT INCOMPLETE — NOTHING WAS TESTED[/bold yellow]", style="yellow")
         else:
-            print("─── ASSESSMENT COMPLETE ───")
+            print("─── ASSESSMENT COMPLETE ───" if tested else "─── ASSESSMENT INCOMPLETE — NOTHING WAS TESTED ───")
         rprint(f"  {icon}  Steps: [cyan]{steps}[/cyan]  |  Tools: [cyan]{total_tools}[/cyan]  |  Findings: [bold yellow]{total_findings}[/bold yellow]")
         rprint("")
         if report:
@@ -473,7 +477,7 @@ def render_event(event_type: str, data: dict) -> None:
 
     elif event_type == "assessment_end":
         status = data.get("status","")
-        style  = "green" if "complete" in status.lower() else "red"
+        style  = "green" if status.lower() == "completed" else ("yellow" if status.lower() == "incomplete" else "red")
         if HAS_RICH:
             console.rule(style=style)
         rprint(f"  📊  Assessment ended — Status: [{style}]{status.upper()}[/{style}]")
@@ -1353,6 +1357,47 @@ def _pick_ollama_model_interactive(cfg: dict) -> str:
     return raw
 
 
+# ─── Command Line Editing (arrow keys + command history) ─────────
+# Windows' input() has no readline, so the arrow keys arrive as raw escape
+# codes and an earlier command cannot be recalled. prompt_toolkit supplies a
+# real line editor; it stays optional so the CLI still runs without it.
+try:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import InMemoryHistory
+    HAS_PROMPT_TOOLKIT = True
+except ImportError:
+    HAS_PROMPT_TOOLKIT = False
+
+
+def _make_command_session():
+    """Build the REPL prompt session, or None when line editing is unavailable."""
+    if not HAS_PROMPT_TOOLKIT or not sys.stdin.isatty():
+        return None
+    try:
+        return PromptSession(history=InMemoryHistory())
+    except Exception:
+        return None
+
+
+def _read_command(session, target_hint: str = "") -> str:
+    """Read one command: ←/→ move the cursor, ↑/↓ walk the command history."""
+    if session is None:
+        if HAS_RICH:
+            console.print(
+                f"\n[bold red]KaliAI{target_hint}[/bold red][bold white] ❯ [/bold white]",
+                end="",
+            )
+            return input()
+        return input(f"\nKaliAI{target_hint} ❯ ")
+    return session.prompt(
+        [
+            ("", "\n"),
+            ("bold fg:#ff5555", f"KaliAI{target_hint}"),
+            ("bold", " ❯ "),
+        ]
+    )
+
+
 # ─── Interactive REPL ────────────────────────────────────────────
 async def interactive_loop(orchestrator, cfg: dict) -> None:
     """Main interactive REPL — HexStrike AI model + direct Kali terminal execution."""
@@ -1362,15 +1407,12 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
 
     print_banner(orchestrator.is_demo_mode, provider, get_model_name(cfg, orchestrator))
 
+    session = _make_command_session()
+
     while True:
         target_hint = f" ({persistent_target})" if persistent_target else ""
         try:
-            if HAS_RICH:
-                prompt_str = f"\n[bold red]KaliAI{target_hint}[/bold red][bold white] ❯ [/bold white]"
-                console.print(prompt_str, end="")
-                user_input = input().strip()
-            else:
-                user_input = input(f"\nKaliAI{target_hint} ❯ ").strip()
+            user_input = _read_command(session, target_hint).strip()
         except (KeyboardInterrupt, EOFError):
             rprint("\n[cyan]  Goodbye! Stay ethical. 👋[/cyan]\n")
             break

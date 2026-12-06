@@ -53,6 +53,7 @@ class AssessmentStatus(str, Enum):
     PLANNING = "planning"
     RUNNING = "running"
     COMPLETED = "completed"
+    INCOMPLETE = "incomplete"
     FAILED = "failed"
     CANCELLED = "cancelled"
 

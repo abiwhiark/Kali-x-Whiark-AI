@@ -14,8 +14,12 @@ class ReportGenerator:
     """Generates structured executive and technical reports for completed assessments."""
 
     @classmethod
-    def generate_markdown(cls, assessment: Assessment) -> str:
-        """Render a full technical and executive report in GitHub-flavored Markdown."""
+    def generate_markdown(cls, assessment: Assessment, tested: bool = True) -> str:
+        """Render a full technical and executive report in GitHub-flavored Markdown.
+
+        `tested` is False when no security tool actually exercised the target: the
+        report then says so instead of reading as a clean bill of health.
+        """
         risk_data = FindingCorrelator.calculate_risk_score(assessment.findings)
         
         md_lines: list[str] = []
@@ -23,13 +27,22 @@ class ReportGenerator:
         md_lines.append(f"**Assessment ID:** `{assessment.id}`  ")
         md_lines.append(f"**Date Generated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}  ")
         md_lines.append(f"**Mode:** {'DEMONSTRATION (MOCK)' if assessment.demo_mode else 'ACTIVE AGENT (GEMINI POWERED)'}  ")
-        md_lines.append(f"**Overall Risk Rating:** `{risk_data['rating']}` (Risk Score: {risk_data['score']}/100)  ")
+        if tested:
+            md_lines.append(f"**Overall Risk Rating:** `{risk_data['rating']}` (Risk Score: {risk_data['score']}/100)  ")
+        else:
+            md_lines.append("**Overall Risk Rating:** `NOT ASSESSED` — no security test was executed  ")
         md_lines.append("")
 
         # 1. Executive Summary
         md_lines.append("## 1. Executive Summary")
         md_lines.append(f"This assessment was conducted with the objective: *\"{assessment.objective}\"*.")
         md_lines.append(f"The automated agent executed **{len(assessment.steps)} operational steps**, resulting in **{len(assessment.findings)} identified findings**.")
+        if not tested:
+            md_lines.append("")
+            md_lines.append(
+                "> **Warning — nothing was tested.** No security test ran against the target, so the "
+                "finding count above reflects an untested target, not a secure one."
+            )
         md_lines.append("")
         md_lines.append("| Severity | Count |")
         md_lines.append("| :--- | :--- |")
@@ -64,7 +77,13 @@ class ReportGenerator:
         # 4. Detailed Findings
         md_lines.append("## 4. Normalized Security Findings")
         if not assessment.findings:
-            md_lines.append("No active vulnerabilities or security warnings were detected during this assessment.")
+            if tested:
+                md_lines.append("No active vulnerabilities or security warnings were detected during this assessment.")
+            else:
+                md_lines.append(
+                    "No test tool was executed against the target, so no findings could be produced. "
+                    "This run does **not** establish that the target is secure."
+                )
         else:
             for idx, f in enumerate(assessment.findings, 1):
                 md_lines.append(f"### 4.{idx} [{f.severity.value.upper()}] {f.title}")

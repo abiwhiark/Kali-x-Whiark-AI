@@ -47,6 +47,24 @@ from backend.services.intelligence_engine import (
 
 logger = logging.getLogger(__name__)
 
+# Tools that only inspect this machine. They never test the target, so running one
+# cannot be the end of an assessment.
+_INFORMATIONAL_TOOLS = frozenset({"tool_inventory", "tool_gap_analysis", "tool_install"})
+def _final_status(tested: bool) -> AssessmentStatus:
+    """A run that never tested the target is incomplete, not completed."""
+    return AssessmentStatus.COMPLETED if tested else AssessmentStatus.INCOMPLETE
+
+
+_MAX_WORK_NUDGES = 3
+_WORK_NUDGE = (
+    "Nothing has tested `{target}` yet — inspecting the tool inventory is not an "
+    "assessment. A missing binary is not a reason to stop: run the tool that does the "
+    "job with what is installed, or use a built-in fallback (xss_exploit, http_sqli_test, "
+    "lfi_exploit, rce_test, target_check, curl_probe). If nothing installed can do it, say "
+    "so in one line and still run what you can. Invoke the tool with a function call now; "
+    "do not reply with prose."
+)
+
 SYSTEM_PROMPT = """You are Kali AI — Whiark × Kali AI — an expert autonomous cybersecurity operator and bug hunter.
 
 You are modeled after HexStrike AI: a professional-grade security assessment platform used by ethical hackers,
@@ -282,6 +300,30 @@ class AgentOrchestrator:
     def is_demo_mode(self) -> bool:
         return self._settings.demo_mode
 
+    @staticmethod
+    def _completion_report(assessment: Assessment, text: str, tested: bool) -> str:
+        """Build the closing report, saying plainly when nothing was tested."""
+        if tested:
+            if assessment.findings:
+                generated = ReportGenerator.generate_markdown(assessment)
+                if text:
+                    return f"{generated}\n\n## 6. AI Technical Analysis & Assessment\n\n{text}"
+                return generated
+            return text or "Assessment finalized."
+
+        target = assessment.plan.scope if assessment.plan else "the target"
+        report = (
+            f"# ⚠️ NOTHING WAS TESTED — `{target}`\n\n"
+            "No security test ran against the target during this run, so these results say "
+            "nothing about whether it is vulnerable. Treat this as an unfinished assessment, "
+            "not a clean bill of health."
+        )
+        if assessment.findings:
+            report += "\n\n" + ReportGenerator.generate_markdown(assessment, tested=False)
+        if text:
+            report += f"\n\n## Agent notes\n\n{text}"
+        return report
+
     def authorize_target(self, target: str) -> None:
         """Authorize a target for scanning in this session."""
         self._validator.authorize_target(target)
@@ -423,8 +465,13 @@ class AgentOrchestrator:
             elif any(kw in obj_lower for kw in ["xss", "cross site script", "exploit xss"]):
                 exploit_guidance = (
                     "XSS EXPLOITATION TASK:\n"
-                    "Call `xss_exploit` directly on the target. Report any reflected/stored XSS payloads found.\n"
-                    "If dalfox is not installed: sudo apt install dalfox"
+                    "1. Call `xss_exploit` on the target now. It uses dalfox when installed and "
+                    "otherwise its own pure-Python reflection probe, so a missing dalfox is NOT "
+                    "a reason to stop.\n"
+                    "2. If nothing reflects, test the other pages and parameters it reports "
+                    "(forms, search boxes, query strings) by calling `xss_exploit` on those URLs.\n"
+                    "3. Report every confirmed reflection with its payload, URL and parameter, and "
+                    "offer dalfox as an optional deeper DOM/stored scan. Never end without testing."
                 )
             elif any(kw in obj_lower for kw in ["lfi", "local file inclusion", "path traversal"]):
                 exploit_guidance = (
@@ -484,10 +531,12 @@ class AgentOrchestrator:
                         f"{', '.join(_gap['needed'])}; "
                         f"installed: {', '.join(_gap['installed']) or 'none'}; "
                         f"missing: {', '.join(_gap['missing']) or 'none'}.\n"
-                        "If a tool you want is missing: call `tool_gap_analysis` for the exact "
-                        "command, then `tool_install` with confirm=false and ask the user whether "
-                        "to install it. Keep working with what is installed meanwhile, and never "
-                        "claim a missing tool produced results."
+                        "A missing binary is not a blocker: run an installed tool, or a built-in "
+                        "fallback (xss_exploit, http_sqli_test, lfi_exploit, rce_test, target_check, "
+                        "curl_probe) that does the same job. Only offer an install (tool_gap_analysis "
+                        "for the command, tool_install with confirm=false, then ask) for a capability "
+                        "nothing here covers, and never end the assessment without testing the "
+                        "target. Never claim a missing tool produced results."
                     )
             except Exception:  # pragma: no cover - inventory must never break a scan
                 logger.debug("tool pre-flight failed", exc_info=True)
@@ -497,6 +546,7 @@ class AgentOrchestrator:
         ]
 
         step_number = 0
+        work_nudges = 0
         max_iterations = self._settings.MAX_AGENT_ITERATIONS
         executed_tools: set[str] = set()
         executed_commands: set[str] = set()
@@ -558,12 +608,17 @@ class AgentOrchestrator:
                         tool_id == "execute_command"
                         and tool_args.get("command", "").strip() in executed_commands
                     )
-                    if (tool_id not in ("execute_command", "tool_install")
+                    if (tool_id not in ({"execute_command"} | _INFORMATIONAL_TOOLS)
                             and tool_id in executed_tools) or is_dup_exec:
                         logger.info("Tool %s was already executed on this target. Completing assessment.", tool_id)
-                        report_md = ReportGenerator.generate_markdown(assessment) if assessment.findings else f"Tool `{tool_id}` finished execution against `{effective_target}`."
+                        tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
+                        report_md = self._completion_report(
+                            assessment,
+                            f"Tool `{tool_id}` finished execution against `{effective_target}`.",
+                            tested,
+                        )
                         assessment.report = report_md
-                        assessment.status = AssessmentStatus.COMPLETED
+                        assessment.status = _final_status(tested)
 
                         yield AgentEvent(
                             event_type="complete",
@@ -573,6 +628,7 @@ class AgentOrchestrator:
                                 "step": step_number,
                                 "total_tool_calls": len(executed_tools),
                                 "total_findings": len(assessment.findings),
+                                "tested": tested,
                             },
                         )
                         break
@@ -834,9 +890,14 @@ class AgentOrchestrator:
                             continue
                         else:
                             # In demo mode, finalize report
-                            report_md = ReportGenerator.generate_markdown(assessment) if assessment.findings else f"Assessment completed for `{tool_id}`."
+                            tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
+                            report_md = self._completion_report(
+                                assessment,
+                                f"Assessment completed for `{tool_id}`.",
+                                tested,
+                            )
                             assessment.report = report_md
-                            assessment.status = AssessmentStatus.COMPLETED
+                            assessment.status = _final_status(tested)
 
                             yield AgentEvent(
                                 event_type="complete",
@@ -846,6 +907,7 @@ class AgentOrchestrator:
                                     "step": step_number,
                                     "total_tool_calls": len(executed_tools),
                                     "total_findings": len(assessment.findings),
+                                    "tested": tested,
                                 },
                             )
                             break
@@ -880,29 +942,39 @@ class AgentOrchestrator:
                         conversation.append({"role": "model", "content": text})
                         continue
 
-                    # If no tool has executed yet and a local/chat model responded in prose instead of
-                    # invoking a tool, nudge it once (switching Ollama to JSON fallback if needed).
-                    if not executed_tools and step_number <= 2 and not self.is_demo_mode:
+                    # Prose is not an assessment. If nothing has tested the target yet — the model
+                    # only inspected the tool inventory, or answered in text — push it back to work
+                    # instead of closing the run with zero findings.
+                    tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
+                    if not tested and not self.is_demo_mode and work_nudges < _MAX_WORK_NUDGES:
+                        work_nudges += 1
                         if isinstance(self._ai_client, OllamaClient):
                             self._ai_client._supports_native_tools = False
                         conversation.append({"role": "model", "content": text})
                         conversation.append({
                             "role": "user",
-                            "content": (
-                                "Do not describe the action in text or wait for external output. "
-                                "Invoke the appropriate registered tool right now."
-                            ),
+                            "content": _WORK_NUDGE.format(target=effective_target),
                         })
+                        yield AgentEvent(
+                            event_type="thinking",
+                            data={
+                                "step": step_number,
+                                "message": "Nothing tested the target yet — directing the agent back to work.",
+                            },
+                        )
                         continue
 
                     # Direct Answer or Final Completion
-                    generated_report = ReportGenerator.generate_markdown(assessment) if assessment.findings else ""
-                    if text and generated_report:
-                        report_md = f"{generated_report}\n\n## 6. AI Technical Analysis & Assessment\n\n{text}"
+                    if tested:
+                        generated_report = ReportGenerator.generate_markdown(assessment) if assessment.findings else ""
+                        if text and generated_report:
+                            report_md = f"{generated_report}\n\n## 6. AI Technical Analysis & Assessment\n\n{text}"
+                        else:
+                            report_md = text or generated_report or "Assessment finalized."
                     else:
-                        report_md = text or generated_report or "Assessment finalized."
+                        report_md = self._completion_report(assessment, text, tested)
                     assessment.report = report_md
-                    assessment.status = AssessmentStatus.COMPLETED
+                    assessment.status = _final_status(tested)
 
                     step = AgentStep(
                         step_number=step_number,
@@ -920,15 +992,17 @@ class AgentOrchestrator:
                             "step": step_number,
                             "total_tool_calls": self._validator.tool_calls_count,
                             "total_findings": len(assessment.findings),
+                            "tested": tested,
                         },
                     )
                     break
 
             # Finalize and persist
             assessment.updated_at = datetime.now(timezone.utc)
-            if assessment.status not in [AssessmentStatus.COMPLETED, AssessmentStatus.FAILED]:
-                assessment.status = AssessmentStatus.COMPLETED
-                assessment.report = ReportGenerator.generate_markdown(assessment) if assessment.findings else "Assessment finalized."
+            if assessment.status not in [AssessmentStatus.COMPLETED, AssessmentStatus.FAILED, AssessmentStatus.INCOMPLETE]:
+                tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
+                assessment.status = _final_status(tested)
+                assessment.report = self._completion_report(assessment, "", tested)
 
             await update_assessment(assessment)
 

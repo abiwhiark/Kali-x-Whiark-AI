@@ -1176,13 +1176,17 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
     """Split attack arguments into the target, the deep flag and scan options.
 
     Supported: ``attack <target> [deep] [--login user:pass] [--login-path PATH]
-    [--cookie "a=b; c=d"] [--endpoint URL] [--tools nmap,nuclei] [--no-tools]``
-    (``--endpoint`` is repeatable).
+    [--cookie "a=b; c=d"] [--header "Name: Value"] [--bearer TOKEN]
+    [--proxy http://127.0.0.1:8080] [--rate RPS] [--endpoint URL]
+    [--tools nmap,nuclei] [--no-tools]`` (``--endpoint`` and ``--header`` are repeatable).
     """
     import shlex
 
-    opts: dict = {"cookies": {}, "login": "", "login_path": "/login", "endpoints": [],
-                   "use_tools": True, "scanners": None}
+    opts: dict = {
+        "cookies": {}, "headers": {}, "proxy": "", "rate": 0.0,
+        "login": "", "login_path": "/login", "endpoints": [],
+        "use_tools": True, "scanners": None,
+    }
     try:
         tokens = shlex.split(line or "")
     except ValueError:
@@ -1205,13 +1209,29 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
             picked = [item.strip() for item in value.split(",") if item.strip()]
             if picked:
                 opts["scanners"] = picked
-        elif key in ("--cookie", "--login", "--login-path", "--endpoint"):
+        elif key in ("--cookie", "--login", "--login-path", "--endpoint", "--header", "--bearer", "--proxy", "--rate"):
             value = inline if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
             if not separator:
                 index += 1
             if key == "--cookie":
                 from backend.services.python_scanner import parse_cookie_string
                 opts["cookies"].update(parse_cookie_string(value))
+            elif key == "--header":
+                if ":" in value:
+                    h_name, _, h_val = value.partition(":")
+                    if h_name.strip():
+                        opts["headers"][h_name.strip()] = h_val.strip()
+            elif key == "--bearer":
+                tok = value.strip()
+                if tok:
+                    opts["headers"]["Authorization"] = f"Bearer {tok}"
+            elif key == "--proxy":
+                opts["proxy"] = value.strip()
+            elif key == "--rate":
+                try:
+                    opts["rate"] = max(0.0, float(value.strip()))
+                except ValueError:
+                    pass
             elif key == "--login":
                 opts["login"] = value.strip()
             elif key == "--login-path":
@@ -1284,6 +1304,8 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
             target, on_step=_on_step, deep=deep,
             cookies=jar or None, endpoints=opts["endpoints"],
             scanners=opts["scanners"], use_external_tools=opts["use_tools"],
+            headers=opts["headers"] or None, proxy=opts["proxy"],
+            rate_limit=opts["rate"],
         ).run()
     except KeyboardInterrupt:
         rprint("[bold yellow]  Attack interrupted by user.[/bold yellow]")

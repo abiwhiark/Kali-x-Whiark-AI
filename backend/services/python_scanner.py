@@ -244,6 +244,54 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
+# ── Runtime HTTP policy (custom headers, proxy, polite rate limiting) ────────
+import threading as _threading
+
+_HTTP_POLICY_LOCK = _threading.Lock()
+_DEFAULT_HEADERS: dict[str, str] = {}
+_PROXY_URL: str = ""
+_RATE_LIMIT_RPS: float = 0.0
+_LAST_REQ_AT: float = 0.0
+
+
+def configure_http_client(
+    *,
+    headers: dict[str, str] | None = None,
+    proxy: str = "",
+    rate_limit: float = 0.0,
+) -> None:
+    """Configure optional default headers, proxy URL, and max requests/sec."""
+    global _OPENER, _DEFAULT_HEADERS, _PROXY_URL, _RATE_LIMIT_RPS
+    with _HTTP_POLICY_LOCK:
+        _DEFAULT_HEADERS = dict(headers or {})
+        _PROXY_URL = (proxy or "").strip()
+        _RATE_LIMIT_RPS = max(0.0, float(rate_limit or 0.0))
+        handlers: list[Any] = [_NoRedirect()]
+        if _PROXY_URL:
+            handlers.append(
+                urllib.request.ProxyHandler({"http": _PROXY_URL, "https": _PROXY_URL})
+            )
+        _OPENER = urllib.request.build_opener(*handlers)
+
+
+def reset_http_client() -> None:
+    """Restore default direct opener, no extra headers, and no rate limit."""
+    configure_http_client(headers=None, proxy="", rate_limit=0.0)
+
+
+def _respect_rate_limit() -> None:
+    global _LAST_REQ_AT
+    with _HTTP_POLICY_LOCK:
+        rps = _RATE_LIMIT_RPS
+        if rps <= 0:
+            return
+        min_gap = 1.0 / rps
+        now = time.monotonic()
+        wait = (_LAST_REQ_AT + min_gap) - now
+        if wait > 0:
+            time.sleep(min(wait, 5.0))
+        _LAST_REQ_AT = time.monotonic()
+
 
 def _headers_to_dict(headers: Any) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -266,6 +314,7 @@ def _http_once(
     body_limit: int,
     data: bytes | None = None,
 ) -> dict[str, Any]:
+    _respect_rate_limit()
     req = urllib.request.Request(url, headers=headers, method=method, data=data)
     started = time.monotonic()
     try:
@@ -322,6 +371,9 @@ def _http_blocking(
         "Accept-Language": "en-US,en;q=0.9",
         "Connection": "close",
     }
+    with _HTTP_POLICY_LOCK:
+        if _DEFAULT_HEADERS:
+            headers.update(_DEFAULT_HEADERS)
     if extra_headers:
         headers.update(extra_headers)
 
@@ -1824,3 +1876,282 @@ async def login_form(
         "url": form["action"],
         "fields": sorted(fields),
     }
+
+
+# ── Modern Web / SPA / API Security Posture Audits ──────────────────────────
+
+_WAF_HEADER_SIGNATURES: tuple[tuple[str, str, str], ...] = (
+    ("Cloudflare", "cf-ray", ""),
+    ("Cloudflare", "server", "cloudflare"),
+    ("Akamai", "x-akamai-transformed", ""),
+    ("Akamai", "server", "akamaighost"),
+    ("Fastly", "x-served-by", "cache-"),
+    ("Fastly", "via", "varnish"),
+    ("AWS CloudFront", "x-amz-cf-id", ""),
+    ("AWS CloudFront", "via", "cloudfront"),
+    ("AWS WAF", "x-amzn-waf-action", ""),
+    ("Sucuri", "x-sucuri-id", ""),
+    ("Sucuri", "server", "sucuri"),
+    ("Imperva/Incapsula", "x-iinfo", ""),
+    ("Imperva/Incapsula", "x-cdn", "imperva"),
+    ("F5 BIG-IP", "server", "bigip"),
+    ("ModSecurity", "server", "mod_security"),
+    ("Vercel", "x-vercel-id", ""),
+    ("Netlify", "x-nf-request-id", ""),
+)
+
+
+def detect_waf(probe: dict[str, Any]) -> list[str]:
+    """Identify WAF / CDN edge providers from HTTP response headers."""
+    headers = {str(k).lower(): str(v).lower() for k, v in (probe.get("headers") or {}).items()}
+    detected: list[str] = []
+    for name, header_key, needle in _WAF_HEADER_SIGNATURES:
+        if header_key not in headers:
+            continue
+        if not needle or needle in headers[header_key]:
+            if name not in detected:
+                detected.append(name)
+    return detected
+
+
+_SCRIPT_SRC_RE = re.compile(r'<script[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_JS_API_PATH_RE = re.compile(
+    r"""["'`](\/(?:api|v[0-9]+|graphql|rest|auth|oauth|admin|internal)(?:\/[A-Za-z0-9_.\-:{}]+)*\/?)["'`]"""
+)
+
+
+async def extract_js_endpoints(
+    root: str,
+    html_body: str,
+    *,
+    max_scripts: int = 8,
+    timeout: float = 6.0,
+    cookies: dict[str, str] | None = None,
+) -> list[str]:
+    """Fetch same-origin JS bundles referenced by *html_body* and extract API route strings."""
+    base = base_url(root)
+    origin_netloc = urllib.parse.urlparse(base).netloc
+    script_urls: list[str] = []
+    for raw_src in _SCRIPT_SRC_RE.findall(html_body or ""):
+        abs_url = urllib.parse.urljoin(base + "/", raw_src.strip())
+        parsed = urllib.parse.urlparse(abs_url)
+        if parsed.netloc == origin_netloc and abs_url not in script_urls:
+            script_urls.append(abs_url)
+            if len(script_urls) >= max_scripts:
+                break
+
+    routes: list[str] = []
+    seen: set[str] = set()
+    for path in _JS_API_PATH_RE.findall(html_body or ""):
+        if path not in seen:
+            seen.add(path)
+            routes.append(urllib.parse.urljoin(base + "/", path.lstrip("/")))
+
+    for script_url in script_urls:
+        res = await _sweep_get(script_url, timeout=timeout, cookies=cookies)
+        if res.get("status") != 200 or not res.get("body"):
+            continue
+        for path in _JS_API_PATH_RE.findall(res["body"]):
+            full = urllib.parse.urljoin(base + "/", path.lstrip("/"))
+            if full not in seen:
+                seen.add(full)
+                routes.append(full)
+                if len(routes) >= 50:
+                    return routes
+    return routes
+
+
+_OPENAPI_PATHS: tuple[str, ...] = (
+    "/openapi.json",
+    "/swagger.json",
+    "/api/openapi.json",
+    "/api/swagger.json",
+    "/v3/api-docs",
+    "/v2/api-docs",
+    "/api-docs",
+)
+
+
+async def check_api_specs(
+    root: str,
+    *,
+    timeout: float = 6.0,
+    cookies: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only check for publicly exposed OpenAPI / Swagger JSON specifications."""
+    base = base_url(root).rstrip("/")
+    found: list[dict[str, Any]] = []
+    for path in _OPENAPI_PATHS:
+        url = base + path
+        res = await _sweep_get(url, timeout=timeout, cookies=cookies)
+        if res.get("status") != 200:
+            continue
+        body = (res.get("body") or "").strip()
+        if not body.startswith("{"):
+            continue
+        try:
+            doc = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if "openapi" in doc or "swagger" in doc or ("paths" in doc and isinstance(doc.get("paths"), dict)):
+            paths = doc.get("paths") if isinstance(doc.get("paths"), dict) else {}
+            found.append({
+                "url": url,
+                "path": path,
+                "spec_version": str(doc.get("openapi") or doc.get("swagger") or "unknown"),
+                "endpoint_count": len(paths),
+                "sample_paths": list(paths.keys())[:10],
+            })
+    return found
+
+
+_GRAPHQL_PATHS: tuple[str, ...] = ("/graphql", "/api/graphql", "/v1/graphql")
+
+
+async def check_graphql_introspection(
+    root: str,
+    *,
+    timeout: float = 6.0,
+    cookies: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only check for whether GraphQL schema introspection is enabled."""
+    base = base_url(root).rstrip("/")
+    query_body = json.dumps({"query": "{__schema{types{name}}}"}).encode("utf-8")
+    extra_headers = {"Content-Type": "application/json"}
+    if cookies:
+        extra_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items() if k and v is not None)
+    exposed: list[dict[str, Any]] = []
+    for path in _GRAPHQL_PATHS:
+        url = base + path
+        res = await asyncio.to_thread(
+            _http_blocking, url, "POST", extra_headers, timeout, 1, SWEEP_BODY_LIMIT, query_body
+        )
+        if res.get("status") != 200:
+            continue
+        body = res.get("body") or ""
+        if "__schema" not in body:
+            continue
+        try:
+            data = json.loads(body)
+            types = data.get("data", {}).get("__schema", {}).get("types", [])
+        except Exception:
+            continue
+        if isinstance(types, list) and types:
+            exposed.append({
+                "url": url,
+                "path": path,
+                "type_count": len(types),
+            })
+    return exposed
+
+
+async def audit_cors(
+    url: str,
+    *,
+    timeout: float = 6.0,
+    cookies: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Check whether CORS dangerously reflects an untrusted Origin header."""
+    probe_origin = "https://cors-audit.invalid"
+    res = await http_request(
+        url,
+        headers={"Origin": probe_origin},
+        timeout=timeout,
+        cookies=cookies,
+    )
+    if res.get("status") == 0:
+        return None
+    hdrs = {str(k).lower(): str(v) for k, v in (res.get("headers") or {}).items()}
+    acao = hdrs.get("access-control-allow-origin", "").strip()
+    acac = hdrs.get("access-control-allow-credentials", "").strip().lower() == "true"
+    if not acao:
+        return None
+    reflected = acao.lower() == probe_origin
+    if reflected and acac:
+        return {
+            "url": url,
+            "severity": "high",
+            "issue": "CORS reflects arbitrary Origin with Access-Control-Allow-Credentials: true",
+            "acao": acao,
+            "acac": True,
+        }
+    if reflected:
+        return {
+            "url": url,
+            "severity": "medium",
+            "issue": "CORS reflects arbitrary Origin header",
+            "acao": acao,
+            "acac": False,
+        }
+    if acao == "*" and acac:
+        return {
+            "url": url,
+            "severity": "medium",
+            "issue": "CORS combines wildcard '*' with Access-Control-Allow-Credentials: true",
+            "acao": acao,
+            "acac": True,
+        }
+    return None
+
+
+_JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+
+
+def _b64url_json(segment: str) -> dict[str, Any] | None:
+    import base64
+    padded = segment + "=" * (-len(segment) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded)
+        obj = json.loads(raw.decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def audit_jwt_tokens(headers: dict[str, str] | None = None, cookies: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """Passively inspect JWT structures in headers/cookies without exposing full tokens."""
+    sources: list[tuple[str, str]] = []
+    for k, v in (headers or {}).items():
+        sources.append((f"header:{k}", str(v)))
+    for k, v in (cookies or {}).items():
+        sources.append((f"cookie:{k}", str(v)))
+
+    findings: list[dict[str, Any]] = []
+    seen_prefix: set[str] = set()
+    now = time.time()
+    for src, text in sources:
+        for token in _JWT_TOKEN_RE.findall(text):
+            prefix = token[:20]
+            if prefix in seen_prefix:
+                continue
+            parts = token.split(".")
+            if len(parts) != 3:
+                continue
+            hdr = _b64url_json(parts[0])
+            payload = _b64url_json(parts[1])
+            if not hdr or not payload:
+                continue
+            seen_prefix.add(prefix)
+            alg = str(hdr.get("alg") or "")
+            issues: list[str] = []
+            severity = "low"
+            if alg.lower() == "none":
+                issues.append("JWT uses alg='none' (unsigned token)")
+                severity = "high"
+            if "exp" not in payload:
+                issues.append("JWT has no 'exp' expiration claim")
+                if severity == "low":
+                    severity = "medium"
+            elif isinstance(payload.get("exp"), (int, float)) and payload["exp"] < now:
+                issues.append("JWT expiration ('exp') is already in the past")
+            if issues:
+                findings.append({
+                    "source": src,
+                    "alg": alg,
+                    "severity": severity,
+                    "issues": issues,
+                    "token_preview": f"{prefix}...[redacted]",
+                })
+    return findings

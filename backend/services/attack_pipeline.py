@@ -137,6 +137,9 @@ class LiveAttackPipeline:
         endpoints: list[str] | None = None,
         scanners: list[str] | None = None,
         use_external_tools: bool = True,
+        headers: dict[str, str] | None = None,
+        proxy: str = "",
+        rate_limit: float = 0.0,
     ) -> None:
         self.target = (target or "").strip()
         parsed = urllib.parse.urlparse(
@@ -154,6 +157,9 @@ class LiveAttackPipeline:
         # Session cookies from a form login or from --cookie keep every later
         # stage inside the authenticated area.
         self.cookies = dict(cookies or {})
+        self.headers = dict(headers or {})
+        self.proxy = (proxy or "").strip()
+        self.rate_limit = float(rate_limit or 0.0)
         # Endpoints the crawler cannot see (SPA APIs, JSON routes) that the
         # operator wants tested anyway.
         self.endpoints = [e.strip() for e in (endpoints or []) if e and e.strip()]
@@ -606,6 +612,95 @@ class LiveAttackPipeline:
                 "findings": [], "duration": "0s",
             }
 
+        if self.headers or self.proxy or self.rate_limit > 0:
+            ps.configure_http_client(
+                headers=self.headers or None,
+                proxy=self.proxy,
+                rate_limit=self.rate_limit,
+            )
+        try:
+            return await self._run_inner(started)
+        finally:
+            if self.headers or self.proxy or self.rate_limit > 0:
+                ps.reset_http_client()
+
+    async def _modern_web_audit(self, root: str, probe: dict[str, Any]) -> dict[str, Any]:
+        """Modern SPA/API posture audit: WAF/CDN, CORS, JWT, OpenAPI, GraphQL, JS routes."""
+        await self._step("modern_web", "running", "Auditing WAF/CDN, CORS, JWT, JS API routes, OpenAPI & GraphQL")
+        waf = ps.detect_waf(probe)
+        target_url = probe.get("url") or root
+        cors, specs, graphql, js_routes = await asyncio.gather(
+            ps.audit_cors(target_url, timeout=self.timeout, cookies=self.cookies or None),
+            ps.check_api_specs(root, timeout=self.timeout, cookies=self.cookies or None),
+            ps.check_graphql_introspection(root, timeout=self.timeout, cookies=self.cookies or None),
+            ps.extract_js_endpoints(root, probe.get("body") or "", timeout=self.timeout, cookies=self.cookies or None),
+        )
+        jwt_issues = ps.audit_jwt_tokens(headers=self.headers or probe.get("headers"), cookies=self.cookies or None)
+
+        if cors:
+            self.findings.append(_finding(
+                title=cors["issue"],
+                severity=cors["severity"],
+                category="CORS configuration",
+                endpoint=cors["url"],
+                description="Cross-origin requests from untrusted origins may read sensitive API responses.",
+                evidence=[f"Access-Control-Allow-Origin: {cors['acao']}",
+                          f"Access-Control-Allow-Credentials: {cors['acac']}"],
+                remediation="Restrict Access-Control-Allow-Origin to an exact allowlist of trusted origins.",
+                confidence="confirmed",
+                source="auto_attack:cors",
+            ))
+        for jwt_item in jwt_issues:
+            self.findings.append(_finding(
+                title=f"JWT configuration issue ({jwt_item['source']})",
+                severity=jwt_item["severity"],
+                category="Authentication",
+                endpoint=target_url,
+                description="; ".join(jwt_item["issues"]),
+                evidence=[f"alg={jwt_item['alg']}", f"token={jwt_item['token_preview']}"],
+                remediation="Reject unsigned tokens (alg=none), enforce short 'exp' lifetimes, and validate signatures server-side.",
+                confidence="confirmed",
+                source="auto_attack:jwt",
+            ))
+        for spec in specs:
+            self.findings.append(_finding(
+                title=f"OpenAPI/Swagger specification exposed: {spec['path']}",
+                severity="low",
+                category="API exposure",
+                endpoint=spec["url"],
+                description=f"API specification ({spec['spec_version']}) exposes {spec['endpoint_count']} route definition(s).",
+                evidence=[f"paths: {', '.join(spec['sample_paths'][:5])}"],
+                remediation="Restrict interactive API docs and schema files to authenticated or internal users in production.",
+                confidence="confirmed",
+                source="auto_attack:openapi",
+            ))
+        for gql in graphql:
+            self.findings.append(_finding(
+                title=f"GraphQL introspection enabled at {gql['path']}",
+                severity="medium",
+                category="API configuration",
+                endpoint=gql["url"],
+                description=f"Schema introspection returned {gql['type_count']} GraphQL type(s), exposing the full API data model.",
+                evidence=[f"POST {gql['path']} __schema returned {gql['type_count']} types"],
+                remediation="Disable GraphQL introspection in production and enforce query depth/cost limits.",
+                confidence="confirmed",
+                source="auto_attack:graphql",
+            ))
+        await self._step(
+            "modern_web", "done",
+            f"WAF={','.join(waf) or 'none'}, {len(js_routes)} JS API route(s), "
+            f"{len(specs)} OpenAPI spec(s), {len(graphql)} GraphQL introspection endpoint(s)",
+        )
+        return {
+            "waf": waf,
+            "cors": cors,
+            "jwt_issues": jwt_issues,
+            "api_specs": specs,
+            "graphql": graphql,
+            "js_endpoints": js_routes,
+        }
+
+    async def _run_inner(self, started: float) -> dict[str, Any]:
         reach = await self._reachability()
         ports = await self._ports()
 
@@ -637,6 +732,10 @@ class LiveAttackPipeline:
                  "form_count": 0, "param_url_count": 0}
         tls: dict[str, Any] | None = None
         injection = {"points": 0, "tested": 0, "findings": 0}
+        modern: dict[str, Any] = {
+            "waf": [], "cors": None, "jwt_issues": [],
+            "api_specs": [], "graphql": [], "js_endpoints": [],
+        }
 
         if reach["reachable"]:
             probe = reach["probe"] or {}
@@ -645,13 +744,14 @@ class LiveAttackPipeline:
             tls = await self._tls(reach["url"] or "", ports)
             content = await self._content(root)
             crawl = await self._attack_surface(root)
+            modern = await self._modern_web_audit(root, probe)
             profile = {
                 "http": True,
                 "https": str(reach["url"] or "").startswith("https://"),
                 "url": reach["url"] or "",
                 "root": root,
                 "technologies": fingerprint.get("technologies") or [],
-                "endpoints": self.endpoints,
+                "endpoints": list(dict.fromkeys(self.endpoints + modern.get("js_endpoints", [])[:15])),
             }
             # The external scanners talk to the same target as the injection
             # stage, so run both at once instead of stacking their runtime.
@@ -686,6 +786,10 @@ class LiveAttackPipeline:
             "open_ports": ports,
             "technologies": fingerprint.get("technologies", []),
             "tls": tls,
+            "waf": modern.get("waf", []),
+            "js_endpoints": modern.get("js_endpoints", []),
+            "api_specs": modern.get("api_specs", []),
+            "graphql_introspection": modern.get("graphql", []),
             "discovered_paths": len(content.get("discovered", [])),
             "exposed_files": [item["path"] for item in content.get("exposed", [])],
             "authenticated": bool(self.cookies),
@@ -745,6 +849,12 @@ def render_report(result: dict[str, Any]) -> str:
         lines.append("- **Technologies:** " + ", ".join(
             f"{t.get('name')} {t.get('version', '')}".strip() for t in technologies
         ))
+    waf = result.get("waf") or []
+    if waf:
+        lines.append(f"- **WAF / CDN detected:** {', '.join(waf)}")
+    js_eps = result.get("js_endpoints") or []
+    if js_eps:
+        lines.append(f"- **JS/API routes discovered:** {len(js_eps)}")
     lines.append(f"- **Pages crawled:** {result.get('pages_crawled', 0)}  "
                  f"**Forms:** {result.get('forms_found', 0)}  "
                  f"**Injection points tested:** {result.get('injection_points_tested', 0)}")

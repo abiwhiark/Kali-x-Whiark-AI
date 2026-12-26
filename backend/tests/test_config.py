@@ -5,7 +5,15 @@ Unit tests for configuration loading and validation.
 from backend.core.config import Settings, get_settings
 
 
-def test_settings_defaults():
+def test_settings_defaults(monkeypatch):
+    for key in (
+        "GEMINI_MODEL",
+        "MAX_AGENT_ITERATIONS",
+        "MAX_TOOL_CALLS",
+        "TOOL_EXECUTION_TIMEOUT",
+        "DATABASE_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
     settings = Settings(_env_file=None)
     assert settings.GEMINI_MODEL in ("gemini-3-flash-preview", "gemini-2.0-flash", "gemini-2.5-flash")
     assert settings.MAX_AGENT_ITERATIONS == 30

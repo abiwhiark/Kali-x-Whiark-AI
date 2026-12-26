@@ -562,6 +562,8 @@ def print_help() -> None:
             ("resume <id>",                "Resume a saved/incomplete assessment from SQLite"),
             ("assets [target]",            "View persistent asset graph (ports, APIs, tech, CVEs)"),
             ("attack-file <targets.txt>",  "Assess multiple authorized targets from a scope file"),
+            ("auth-diff <url1,url2> ...",  "Dual-session access-control diff (A vs B vs unauth)"),
+            ("notify <webhook> <msg>",     "Send a JSON alert to Slack/Discord/generic webhook"),
             ("report <id> [--format ...]", "Export report: md | html | json | sarif [--out file]"),
             ("diff <id1> <id2>",           "Compare findings between two saved assessments"),
             ("target <host>",              "Authorize + set a persistent scan target"),
@@ -765,6 +767,28 @@ def is_scan_request(text: str, has_target: bool = False) -> bool:
     if has_exploit_intent and (has_target_in_text or has_target):
         return True
 
+    # Content/purpose queries (e.g. "scan example.com and tell what is the purpose / what do they offer")
+    # should route to chat mode with fetch_webpage — NOT a heavy multi-step pentest report.
+    content_info_phrases = (
+        "purpose of", "what do they offer", "what does it offer", "what does this site offer",
+        "what do they do", "what does the website do", "what is this website",
+        "what is the website", "about this website", "about the website",
+        "summarize the website", "summary of", "services they offer", "products they offer",
+        "what they sell", "what they offer",
+    )
+    security_intent_terms = (
+        "vuln", "vulnerabilit", "exploit", "pentest", "penetration", "sql", "xss", "lfi",
+        "rce", "idor", "csrf", "ssrf", "port", "subdomain", "directory", "dir ", "header",
+        "ssl", "tls", "cve", "misconfig", "brute", "hack", "attack", "security audit",
+        "security scan",
+    )
+    if (
+        any(p in t for p in content_info_phrases)
+        and not has_explicit_sec_tool
+        and not any(s in t for s in security_intent_terms)
+    ):
+        return False
+
     # Generic scan/audit/recon verbs only trigger assessment mode when targeting a real host/URL
     generic_sec_verbs = ("scan", "audit", "recon", "enumerate", "security test", "vuln check")
     has_generic_sec = any(re.search(rf"\b{re.escape(v)}\b", t) for v in generic_sec_verbs)
@@ -925,12 +949,33 @@ async def _run_osint_cli(user_input: str, lower: str) -> None:
 
 
 async def run_chat(orchestrator, message: str, history: list[dict[str, str]]) -> None:
-    """Run conversational chat turn with live tool status updates and Markdown rendering."""
+    """Run conversational chat turn with live streaming for fast Q&A and tool status updates."""
     clean_msg = message
     if clean_msg.lower().startswith("/chat "):
         clean_msg = clean_msg[6:].strip()
 
     rprint("")
+    # Fast streaming path for pure Q&A (skips 15 tool schemas + renders tokens immediately!)
+    fast_fn = getattr(orchestrator, "is_fast_chat", None)
+    stream_fn = getattr(orchestrator, "stream_chat", None)
+    if callable(fast_fn) and callable(stream_fn) and fast_fn(clean_msg):
+        if HAS_RICH:
+            console.rule("[bold cyan]KALI AI[/bold cyan]", style="cyan")
+        else:
+            print("\nKali AI:")
+        chunks: list[str] = []
+        async for chunk in stream_fn(clean_msg, history=history):
+            chunks.append(chunk)
+            print(chunk, end="", flush=True)
+        print()
+        if HAS_RICH:
+            console.rule(style="dim")
+        reply = "".join(chunks)
+        history.append({"role": "user", "content": clean_msg})
+        history.append({"role": "assistant", "content": reply})
+        rprint("")
+        return
+
     if HAS_RICH:
         with console.status("[bold cyan]Kali AI is thinking...[/bold cyan]", spinner="dots") as status:
             def _on_tool_event(ev_type: str, ev_data: dict) -> None:
@@ -1649,6 +1694,79 @@ async def _run_attack_file_cli(raw_args: str, orchestrator) -> None:
         await _run_live_attack(f"{t} {extra_flags}".strip())
 
 
+async def _run_auth_diff_cli(raw_args: str, orchestrator) -> None:
+    """Interactive dual-session access-control diff (Autorize-style)."""
+    import shlex
+    from backend.services.auth_diff import diff_access_control
+    from backend.services.python_scanner import parse_cookie_string
+    from backend.services.security.consent_gate import ConsentGate, get_consent_gate
+
+    try:
+        tokens = shlex.split(raw_args)
+    except ValueError:
+        tokens = raw_args.split()
+    if not tokens:
+        rprint("  [yellow]Usage: auth-diff <url1,url2> [--bearer-a T] [--bearer-b T] [--cookie-a C] [--cookie-b C][/yellow]\n")
+        return
+    endpoints = [u.strip() for u in tokens[0].split(",") if u.strip()]
+    headers_a: dict[str, str] = {}
+    headers_b: dict[str, str] = {}
+    cookies_a: dict[str, str] = {}
+    cookies_b: dict[str, str] = {}
+    i = 1
+    while i + 1 < len(tokens):
+        flag, val = tokens[i], tokens[i + 1]
+        if flag == "--bearer-a":
+            headers_a["Authorization"] = f"Bearer {val}"
+        elif flag == "--bearer-b":
+            headers_b["Authorization"] = f"Bearer {val}"
+        elif flag == "--cookie-a":
+            cookies_a.update(parse_cookie_string(val))
+        elif flag == "--cookie-b":
+            cookies_b.update(parse_cookie_string(val))
+        i += 2
+    gate = get_consent_gate()
+    for url in endpoints:
+        if not gate.is_consented(url):
+            rprint(f"\n  [bold yellow]⚠  Authorization required for:[/bold yellow] [cyan]{url}[/cyan]")
+            try:
+                ans = input("  Proceed? [yes/no]: ")
+            except (EOFError, KeyboardInterrupt):
+                ans = "no"
+            if not ConsentGate.parse_user_answer(ans):
+                rprint("  [yellow]Cancelled.[/yellow]\n")
+                return
+            gate.grant_consent(url, acknowledgement="auth-diff")
+            orchestrator.authorize_target(url)
+    res = await diff_access_control(
+        endpoints,
+        auth_a_headers=headers_a or None,
+        auth_a_cookies=cookies_a or None,
+        auth_b_headers=headers_b or None,
+        auth_b_cookies=cookies_b or None,
+    )
+    rprint(f"\n  [bold cyan]Auth-Diff tested:[/bold cyan] {res['tested']} endpoint(s), "
+           f"[bold yellow]{res['finding_count']}[/bold yellow] potential issue(s).")
+    for f in res["findings"]:
+        rprint(f"    [red]• {f['title']}[/red] — {f['evidence'][0]}")
+    rprint("")
+
+
+async def _send_notify_cli(raw_args: str) -> None:
+    """Send a manual alert via Slack/Discord/generic webhook."""
+    from backend.services.notifier import send_webhook
+
+    parts = raw_args.split(None, 1)
+    if len(parts) < 2:
+        rprint("  [yellow]Usage: notify <webhook_url> <message>[/yellow]\n")
+        return
+    res = await send_webhook(parts[0], "Kali AI Alert", parts[1])
+    if res.get("ok"):
+        rprint(f"  [green]✔ Webhook sent (HTTP {res.get('status')})[/green]\n")
+    else:
+        rprint(f"  [red]✘ Webhook failed:[/red] {res.get('error')}\n")
+
+
 async def _diff_assessments_cli(raw_args: str) -> None:
     """Compare findings between two saved assessments."""
     from backend.database.db import find_assessment
@@ -1798,6 +1916,14 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
 
         elif lower.startswith("attack-file "):
             await _run_attack_file_cli(user_input[12:].strip(), orchestrator)
+            continue
+
+        elif lower == "auth-diff" or lower.startswith("auth-diff "):
+            await _run_auth_diff_cli(user_input[9:].strip() if " " in user_input else "", orchestrator)
+            continue
+
+        elif lower.startswith("notify "):
+            await _send_notify_cli(user_input[7:].strip())
             continue
 
         elif lower.startswith(("needs ", "tools for ")):

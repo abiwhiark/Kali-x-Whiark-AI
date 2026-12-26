@@ -1914,6 +1914,34 @@ def detect_waf(probe: dict[str, Any]) -> list[str]:
     return detected
 
 
+_BLOCK_BODY_MARKERS: tuple[tuple[str, str], ...] = (
+    ("cf-chl-", "Cloudflare challenge"),
+    ("attention required! | cloudflare", "Cloudflare WAF block"),
+    ("access denied", "WAF/Origin Access Denied"),
+    ("incapsula incident id", "Imperva/Incapsula block"),
+    ("too many requests", "Rate limited"),
+    ("request blocked", "WAF request block"),
+)
+
+
+def classify_http_block(response: dict[str, Any]) -> str:
+    """Return a short label when a response looks rate-limited, proxied, or WAF-blocked ('' otherwise)."""
+    status = int(response.get("status") or 0)
+    if status == 429:
+        return "rate_limited (HTTP 429)"
+    if status in (502, 503, 504):
+        return f"proxy_or_gateway_error (HTTP {status})"
+    if status in (403, 406, 503):
+        body_low = str(response.get("body") or "")[:4000].lower()
+        for needle, label in _BLOCK_BODY_MARKERS:
+            if needle in body_low:
+                return f"waf_block ({label}, HTTP {status})"
+        hdrs = {str(k).lower(): str(v).lower() for k, v in (response.get("headers") or {}).items()}
+        if "cf-mitigated" in hdrs or "x-amzn-waf-action" in hdrs:
+            return f"waf_block (HTTP {status})"
+    return ""
+
+
 _SCRIPT_SRC_RE = re.compile(r'<script[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
 _JS_API_PATH_RE = re.compile(
     r"""["'`](\/(?:api|v[0-9]+|graphql|rest|auth|oauth|admin|internal)(?:\/[A-Za-z0-9_.\-:{}]+)*\/?)["'`]"""

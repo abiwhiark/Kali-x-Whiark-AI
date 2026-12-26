@@ -201,13 +201,17 @@ class LiveAttackPipeline:
         for url in candidates:
             probe = await ps.probe_http(url, timeout=self.timeout)
             if probe["status"]:
+                block_label = ps.classify_http_block(probe)
+                detail = f"{url} answered HTTP {probe['status']} ({probe['elapsed']}s)"
+                if block_label:
+                    detail += f" — {block_label}"
                 await self._step(
                     "reachable", "done",
-                    f"{url} answered HTTP {probe['status']} ({probe['elapsed']}s)",
-                    url=url, status_code=probe["status"],
+                    detail,
+                    url=url, status_code=probe["status"], block_warning=block_label,
                 )
                 return {"ip": ip, "reachable": True, "url": probe["url"] or url,
-                        "probe": probe, "error": ""}
+                        "probe": probe, "error": "", "block_warning": block_label}
 
         await self._step("reachable", "failed", f"{self.netloc} resolved to {ip} but no HTTP service answered")
         return {"ip": ip, "reachable": False, "url": "", "probe": None,
@@ -766,6 +770,37 @@ class LiveAttackPipeline:
             await self._step("cve_intel", "done", f"{len(matches)} NVD/KEV CVE match(es) enriched")
         return matches
 
+    async def _recheck_findings(self, max_checks: int = 8) -> int:
+        """Re-check confirmed exposure/OpenAPI/CORS findings once to reduce flaky false positives."""
+        checked = 0
+        for finding in self.findings:
+            if checked >= max_checks:
+                break
+            cat = str(finding.get("category") or "").lower()
+            endpoint = str(finding.get("endpoint") or "")
+            if not endpoint.startswith(("http://", "https://")):
+                continue
+            if cat not in ("exposure", "api exposure", "cors configuration"):
+                continue
+            if finding.get("confidence") != "confirmed":
+                continue
+            checked += 1
+            if cat == "cors configuration":
+                recheck = await ps.audit_cors(endpoint, timeout=self.timeout, cookies=self.cookies or None)
+                finding["verified"] = recheck is not None
+                if not finding["verified"]:
+                    finding["confidence"] = "potential"
+            else:
+                res = await ps.http_request(endpoint, timeout=self.timeout, cookies=self.cookies or None)
+                ok = int(res.get("status") or 0) in (200, 204, 301, 302, 401, 403)
+                block = ps.classify_http_block(res)
+                finding["verified"] = ok and not block
+                if not finding["verified"]:
+                    finding["confidence"] = "potential"
+        if checked:
+            await self._step("verify", "done", f"Re-checked {checked} finding(s) for reproducibility")
+        return checked
+
     async def _persist_asset_graph(
         self,
         ports: list[dict[str, Any]],
@@ -868,6 +903,7 @@ class LiveAttackPipeline:
                     fingerprint.setdefault("technologies", []).append(tech)
                     known.add(str(tech.get("name", "")).lower())
             cves = await self._enrich_cves(fingerprint.get("technologies") or [])
+            await self._recheck_findings()
             await self._persist_asset_graph(ports, fingerprint, modern, cves)
         else:
             cves = []
@@ -887,6 +923,7 @@ class LiveAttackPipeline:
             "host": self.host,
             "ip": reach.get("ip", ""),
             "reachable": reach["reachable"],
+            "block_warning": reach.get("block_warning", ""),
             "url": reach.get("url", ""),
             "error": reach.get("error", "") if not reach["reachable"] else "",
             "open_ports": ports,
@@ -959,6 +996,8 @@ def render_report(result: dict[str, Any]) -> str:
     waf = result.get("waf") or []
     if waf:
         lines.append(f"- **WAF / CDN detected:** {', '.join(waf)}")
+    if result.get("block_warning"):
+        lines.append(f"- **Block / Rate-limit warning:** {result['block_warning']}")
     js_eps = result.get("js_endpoints") or []
     if js_eps:
         lines.append(f"- **JS/API routes discovered:** {len(js_eps)}")

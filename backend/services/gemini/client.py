@@ -127,13 +127,15 @@ def list_gemini_models(api_key: str = "") -> list[str]:
 
 
 class GeminiClient:
-    """Google Gemini API client with automatic model fallback and REST fallback."""
+    """Google Gemini API client with automatic model fallback, dead-model cache, and REST fallback."""
 
     def __init__(self, api_key: str = "", model: str = "") -> None:
         settings = get_settings()
         self._api_key = api_key or settings.GEMINI_API_KEY
         self._model_name = model or settings.GEMINI_MODEL or "gemini-2.0-flash"
         self._discovered_models: list[str] | None = None
+        self._dead_models: set[str] = set()
+        self._cooldown_until: dict[str, float] = {}
         self._genai = None
         self._client = None
 
@@ -254,11 +256,46 @@ class GeminiClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=20) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as he:
             err_body = he.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {he.code}: {err_body}") from he
+
+    def _stream_via_rest(self, model_name: str, payload: dict[str, Any]):
+        """Yield incremental text chunks from Gemini SSE streamGenerateContent."""
+        import json
+        import urllib.error
+        import urllib.request
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse"
+        body = json.dumps(payload, default=str).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self._api_key,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_str = line[5:].strip()
+                if not chunk_str or chunk_str == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(chunk_str)
+                except json.JSONDecodeError:
+                    continue
+                for cand in chunk.get("candidates") or []:
+                    for part in (cand.get("content") or {}).get("parts") or []:
+                        text = part.get("text") if isinstance(part, dict) else None
+                        if text:
+                            yield text
 
     @staticmethod
     def _parse_rest_response(resp_json: dict[str, Any]) -> AIResponse:
@@ -298,9 +335,16 @@ class GeminiClient:
         _allow_empty_tool_retry: bool = True,
     ) -> AIResponse:
         import asyncio
+        import time
 
         func_decls = _build_function_declarations(tools)
-        candidate_models = [self._model_name] + [m for m in GEMINI_MODELS_FALLBACK if m != self._model_name]
+        now = time.monotonic()
+        raw_candidates = [self._model_name] + [m for m in GEMINI_MODELS_FALLBACK if m != self._model_name]
+        # Skip models already known to 404 or currently in 429 cooldown.
+        candidate_models = [
+            m for m in raw_candidates
+            if m not in self._dead_models and self._cooldown_until.get(m, 0.0) <= now
+        ] or [self._model_name]
 
         # ── Path A: Official google-genai SDK ──────────────────────────
         sdk_config = None
@@ -382,9 +426,9 @@ class GeminiClient:
         discovered_added = False
         is_fallback = False  # True once we've moved past the primary model
 
-        while queue:
+        while queue and len(tried) < 5:
             attempt_model = queue.pop(0)
-            if attempt_model in tried:
+            if attempt_model in tried or attempt_model in self._dead_models:
                 continue
             tried.add(attempt_model)
             # Always use v1beta REST when tools are involved — REST preserves thought_signature
@@ -429,7 +473,8 @@ class GeminiClient:
                 last_error = err
                 is_fallback = True  # Every subsequent attempt is a fallback
                 if "404" in err or "no longer available" in err or "NOT_FOUND" in err:
-                    logger.debug("Model %s not found (404), trying next model...", attempt_model)
+                    self._dead_models.add(attempt_model)
+                    logger.debug("Model %s not found (404), cached as unavailable...", attempt_model)
                     if not discovered_added:
                         discovered_added = True
                         if self._discovered_models is None:
@@ -437,11 +482,12 @@ class GeminiClient:
                                 list_gemini_models, self._api_key
                             )
                         for m in self._discovered_models:
-                            if m not in tried and m not in queue:
+                            if m not in tried and m not in queue and m not in self._dead_models:
                                 queue.insert(0, m)
                     continue
                 elif "RESOURCE_EXHAUSTED" in err or "429" in err:
-                    logger.debug("Rate limit on %s (429), trying next fallback model...", attempt_model)
+                    self._cooldown_until[attempt_model] = time.monotonic() + 60.0
+                    logger.debug("Rate limit on %s (429), cooling down 60s...", attempt_model)
                     continue
                 elif "INVALID_ARGUMENT" in err and "thought_signature" in err:
                     # thought_signature errors: strip sigs and retry the SAME model once
@@ -484,6 +530,7 @@ class GeminiClient:
                     f"Last error: `{last_error[:240]}`"
                     f"{ollama_hint}"
                 ),
+                finish_reason="error",
                 provider="gemini",
             )
 
@@ -544,6 +591,65 @@ class GeminiClient:
                 _allow_empty_tool_retry=False,
             )
         return AIResponse(text="\n".join(text_parts) if text_parts else "", provider="gemini")
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = "",
+        temperature: float = 0.5,
+    ):
+        """Yield text chunks truly live via SSE using a worker thread + asyncio.Queue."""
+        import asyncio
+        import threading
+        import time
+
+        now = time.monotonic()
+        raw_candidates = [self._model_name] + [m for m in GEMINI_MODELS_FALLBACK if m != self._model_name]
+        candidates = [
+            m for m in raw_candidates
+            if m not in self._dead_models and self._cooldown_until.get(m, 0.0) <= now
+        ] or [self._model_name]
+
+        payload = self._build_rest_payload(messages, [], system_prompt=system_prompt, temperature=temperature)
+        loop = asyncio.get_running_loop()
+        for attempt_model in candidates[:3]:
+            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+            def _worker(model_name: str = attempt_model) -> None:
+                try:
+                    for ch in self._stream_via_rest(model_name, payload):
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", ch))
+                    loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                except Exception as exc:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            emitted = False
+            errored: Exception | None = None
+            while True:
+                kind, value = await queue.get()
+                if kind == "chunk":
+                    emitted = True
+                    yield value
+                elif kind == "done":
+                    if emitted and attempt_model != self._model_name:
+                        self._model_name = attempt_model
+                    break
+                else:
+                    errored = value
+                    break
+            if emitted:
+                return
+            if errored is not None:
+                err = str(errored)
+                if "404" in err or "NOT_FOUND" in err:
+                    self._dead_models.add(attempt_model)
+                elif "429" in err or "RESOURCE_EXHAUSTED" in err:
+                    self._cooldown_until[attempt_model] = time.monotonic() + 60.0
+                continue
+        resp = await self.chat(messages, [], system_prompt=system_prompt, temperature=temperature)
+        if resp.text:
+            yield resp.text
 
     async def simple_chat(self, message: str, history: list[dict] | None = None, system_prompt: str = "") -> str:
         """Simple conversational chat without tools (SDK or REST)."""

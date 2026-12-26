@@ -31,6 +31,7 @@ from backend.services.ctf import (
     ctf_flag_hunt_executor, ctf_web_hunt_executor, ctf_triage_executor,
 )
 from backend.services.cve_intel import cve_lookup_executor
+from backend.services.auth_diff import auth_diff_executor
 
 # Type alias for tool executor functions
 ToolExecutor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -2065,7 +2066,7 @@ def create_registry() -> ToolRegistry:
         ToolDefinition(
             id="curl_probe",
             name="Curl HTTP Probe",
-            description="HTTP header inspection, redirect chain analysis, and banner grabbing via curl.",
+            description="HTTP header inspection, redirect chain analysis, and banner grabbing via curl. Headers only — use fetch_webpage to read page title, text, and what a website offers.",
             category=ToolCategory.WEB_ANALYSIS,
             input_schema={
                 "type": "object",
@@ -2631,6 +2632,70 @@ def create_registry() -> ToolRegistry:
             timeout=30,
         ),
         cve_lookup_executor,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="auth_diff_audit",
+            name="Dual-Session Access-Control Diff",
+            description=(
+                "Autorize-style read-only GET comparison across Account A (baseline), optional "
+                "Account B (lower privilege), and unauthenticated requests to flag potential "
+                "missing authentication or broken access control (IDOR) on authorized endpoints."
+            ),
+            category=ToolCategory.WEB_ANALYSIS,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "endpoints": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Authorized endpoint URLs to compare.",
+                    },
+                    "bearer_a": {"type": "string", "description": "Bearer token for Account A (baseline)."},
+                    "bearer_b": {"type": "string", "description": "Optional Bearer token for Account B."},
+                    "cookie_a": {"type": "string", "description": "Optional Cookie header for Account A."},
+                    "cookie_b": {"type": "string", "description": "Optional Cookie header for Account B."},
+                    "check_unauth": {"type": "boolean", "description": "Compare against unauthenticated GET (default true)."},
+                },
+                "required": ["endpoints"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.MEDIUM,
+            timeout=120,
+        ),
+        auth_diff_executor,
+    )
+
+    async def _fetch_webpage_exec(args: dict[str, Any]) -> dict[str, Any]:
+        from backend.services.web_content import fetch_webpage
+        target = str(args.get("target") or args.get("url") or "").strip()
+        max_chars = int(args.get("max_text_chars") or 4000)
+        return await fetch_webpage(target, max_text_chars=max(500, min(max_chars, 12000)))
+
+    registry.register(
+        ToolDefinition(
+            id="fetch_webpage",
+            name="Fetch Webpage Content & Summary",
+            description=(
+                "Fetch a website's HTML and extract readable content: page title, meta description, "
+                "headings, key navigation links, contact emails/phones, and visible body text. "
+                "Use this whenever the user asks what a website is, its purpose, or what it offers."
+            ),
+            category=ToolCategory.WEB_ANALYSIS,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Website domain or full URL."},
+                    "max_text_chars": {"type": "integer", "description": "Max visible text characters (default 4000)."},
+                },
+                "required": ["target"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=25,
+        ),
+        _fetch_webpage_exec,
     )
 
     return registry

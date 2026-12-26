@@ -162,13 +162,15 @@ async def _fetch_url(
 
 def _make_session() -> Any:
     """Create an httpx.AsyncClient if available, otherwise return None (fallback mode)."""
+    import os
     try:
         import httpx
+        insecure = os.environ.get("OSINT_INSECURE_TLS", "").strip().lower() in ("1", "true", "yes")
         return httpx.AsyncClient(
             headers=_HEADERS,
             timeout=_HTTP_TIMEOUT,
             follow_redirects=True,
-            verify=False,
+            verify=not insecure,
         )
     except ImportError:
         return None

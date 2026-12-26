@@ -87,10 +87,29 @@ class ToolResult:
 # TOOL REGISTRY — maps tool_id → command builder
 # ---------------------------------------------------------------------------
 
+def _sanitize_flags(raw_flags: Any) -> list[str]:
+    """Split and filter CLI flags to block control chars, newlines, and dangerous exec flags."""
+    if isinstance(raw_flags, str):
+        tokens = raw_flags.split()
+    elif isinstance(raw_flags, list):
+        tokens = [str(t) for t in raw_flags]
+    else:
+        return []
+    safe: list[str] = []
+    blocked_prefixes = ("--eval", "--os-cmd", "--os-shell", "--file-write")
+    for tok in tokens:
+        if any(c in tok for c in ("\n", "\r", "\x00", ";", "|", "`", "$(")):
+            continue
+        if any(tok.lower().startswith(bp) for bp in blocked_prefixes):
+            continue
+        safe.append(tok)
+    return safe
+
+
 def _build_nmap(args: dict[str, Any]) -> list[str]:
     target = args.get("target", "localhost")
-    flags = args.get("flags", "-sV -sC --open")
-    cmd = ["nmap"] + flags.split() + [target]
+    flags = _sanitize_flags(args.get("flags", "-sV -sC --open"))
+    cmd = ["nmap"] + flags + [target]
     return cmd
 
 def _build_nikto(args: dict[str, Any]) -> list[str]:
@@ -135,10 +154,10 @@ def _build_hashcat(args: dict[str, Any]) -> list[str]:
 
 def _build_sqlmap(args: dict[str, Any]) -> list[str]:
     target = args.get("target", "")
-    extra = args.get("flags", "--batch --level=2 --risk=1")
+    extra = _sanitize_flags(args.get("flags", "--batch --level=2 --risk=1"))
     if not target:
         raise ValueError("sqlmap requires 'target' URL.")
-    return ["sqlmap", "-u", target] + extra.split()
+    return ["sqlmap", "-u", target] + extra
 
 def _build_dirb(args: dict[str, Any]) -> list[str]:
     target = args.get("target", "localhost")
@@ -201,8 +220,8 @@ def _build_smbclient(args: dict[str, Any]) -> list[str]:
 
 def _build_curl(args: dict[str, Any]) -> list[str]:
     target = args.get("target", "localhost")
-    flags = args.get("flags", "-sI")
-    return ["curl"] + flags.split() + [target]
+    flags = _sanitize_flags(args.get("flags", "-sI"))
+    return ["curl"] + flags + [target]
 
 def _build_wget(args: dict[str, Any]) -> list[str]:
     target = args.get("target", "localhost")

@@ -113,20 +113,59 @@ class FindingNormalizer:
         headers = output.get("headers", {})
 
         # Header disclosures
-        if "Server" in headers:
-            findings.append(Finding(
-                title=f"Server Banner Information Disclosure ({headers['Server']})",
-                severity=Severity.LOW,
-                confidence=Confidence.CONFIRMED,
-                category="Information Disclosure",
-                affected_asset=host,
-                description=f"The web server reveals its software and version in the Server header: {headers['Server']}",
-                evidence=[f"Server: {headers['Server']}"],
-                impact="Allows targeted exploit selection against specific server software releases.",
-                remediation="Configure server tokens to production mode (e.g., server_tokens off in nginx).",
-                source_tool="whatweb_scan",
-                verification_status="verified",
-            ))
+        if "Server" in headers and str(headers["Server"]).strip():
+            server_val = str(headers["Server"]).strip()
+            server_low = server_val.lower()
+            has_version = any(ch.isdigit() for ch in server_val)
+            cdn_proxies = (
+                "cloudflare", "cloudfront", "fastly", "akamai", "akamaighost",
+                "vercel", "netlify", "github.com", "gws", "sffe", "squarespace",
+                "shopify", "sucuri", "incapsula", "imperva",
+            )
+            if not has_version and any(proxy in server_low for proxy in cdn_proxies):
+                findings.append(Finding(
+                    title=f"CDN/Edge Proxy Detected ({server_val})",
+                    severity=Severity.INFORMATIONAL,
+                    confidence=Confidence.CONFIRMED,
+                    category="Technology Identification",
+                    affected_asset=host,
+                    description=(
+                        f"The HTTP Server header indicates an edge/CDN proxy ({server_val}). "
+                        "Origin web server software and version are not disclosed."
+                    ),
+                    evidence=[f"Server: {server_val}"],
+                    impact="Informational only — confirms traffic passes through a CDN/reverse proxy.",
+                    remediation="No action required to hide origin versions; ensure origin IP access is restricted to the CDN.",
+                    source_tool="whatweb_scan",
+                    verification_status="verified",
+                ))
+            else:
+                if "apache" in server_low:
+                    remed = "Set `ServerTokens Prod` and `ServerSignature Off` in Apache configuration."
+                elif "nginx" in server_low:
+                    remed = "Set `server_tokens off;` in nginx configuration."
+                elif "iis" in server_low:
+                    remed = "Suppress the Server header using URL Rewrite / requestFiltering `removeServerHeader=\"true\"` in IIS."
+                else:
+                    remed = "Strip or minimize the Server header at the web server or reverse proxy."
+                desc = (
+                    f"The web server reveals its software and version in the Server header: {server_val}"
+                    if has_version
+                    else f"The web server discloses its software name in the Server header: {server_val}"
+                )
+                findings.append(Finding(
+                    title=f"Server Banner Information Disclosure ({server_val})",
+                    severity=Severity.LOW,
+                    confidence=Confidence.CONFIRMED,
+                    category="Information Disclosure",
+                    affected_asset=host,
+                    description=desc,
+                    evidence=[f"Server: {server_val}"],
+                    impact="Assists attackers in profiling server software during reconnaissance.",
+                    remediation=remed,
+                    source_tool="whatweb_scan",
+                    verification_status="verified",
+                ))
 
         if "X-Powered-By" in headers:
             findings.append(Finding(

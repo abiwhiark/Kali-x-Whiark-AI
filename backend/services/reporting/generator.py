@@ -116,11 +116,34 @@ class ReportGenerator:
                     md_lines.append(f"- **Recommended Remediation:** {f.remediation}")
                 md_lines.append("")
 
-        # 5. Strategic Recommendations
+        # 5. Strategic Recommendations (derived from actual findings)
         md_lines.append("## 5. Strategic Remediation Roadmap")
-        md_lines.append("1. **Remediate Critical and High-risk items immediately**: Patch identified service vulnerabilities and close unnecessary open administrative interfaces.")
-        md_lines.append("2. **Harden Web Configuration**: Add missing HTTP security headers (CSP, X-Frame-Options) and disable verbose server software banners.")
-        md_lines.append("3. **Enforce Least Privilege Network Access**: Filter backend database and administration ports from unauthenticated network segments.")
+        breakdown = risk_data["breakdown"]
+        categories = {f.category.lower() for f in assessment.findings}
+        recs: list[str] = []
+        if breakdown.get("critical", 0) or breakdown.get("high", 0):
+            recs.append(
+                "**Remediate Critical and High-risk findings immediately**: "
+                "Address the confirmed vulnerabilities listed in Section 4 and re-verify after patching."
+            )
+        if breakdown.get("medium", 0):
+            recs.append(
+                "**Schedule Medium-risk hardening**: Fix misconfigurations, missing protections, or exposed services noted above."
+            )
+        if "information disclosure" in categories or breakdown.get("low", 0):
+            recs.append(
+                "**Reduce information exposure**: Trim verbose server/framework headers and add standard security headers (CSP, X-Frame-Options, HSTS) where missing."
+            )
+        if not tested:
+            recs.append(
+                "**Complete active testing**: No security tool executed against the target, so run an authorized scan before drawing security conclusions."
+            )
+        elif not recs:
+            recs.append(
+                "**No urgent remediation items from this run**: Only informational observations (or no findings) were produced. Expand scope if deeper security coverage is required."
+            )
+        for idx, rec in enumerate(recs, 1):
+            md_lines.append(f"{idx}. {rec}")
         md_lines.append("")
         md_lines.append("---")
         md_lines.append("*Report generated autonomously by Kali AI Security Operator.*")

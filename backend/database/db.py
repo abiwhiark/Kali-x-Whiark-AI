@@ -145,3 +145,33 @@ async def list_assessments(limit: int = 50) -> list[Assessment]:
         ) as cursor:
             rows = await cursor.fetchall()
             return [_row_to_assessment(dict(r)) for r in rows]
+
+
+async def find_assessment(id_or_prefix: str) -> Assessment | None:
+    """Lookup an assessment by full ID or unique leading prefix."""
+    key = (id_or_prefix or "").strip()
+    if not key:
+        return None
+    exact = await get_assessment(key)
+    if exact is not None:
+        return exact
+    await init_db()
+    async with aiosqlite.connect(_get_db_path()) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM assessments WHERE id LIKE ? ORDER BY created_at DESC LIMIT 2",
+            (f"{key}%",),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            if len(rows) == 1:
+                return _row_to_assessment(dict(rows[0]))
+            return None
+
+
+async def delete_assessment(assessment_id: str) -> bool:
+    """Delete an assessment by ID. Returns True if a row was removed."""
+    await init_db()
+    async with aiosqlite.connect(_get_db_path()) as db:
+        cursor = await db.execute("DELETE FROM assessments WHERE id = ?", (assessment_id,))
+        await db.commit()
+        return (cursor.rowcount or 0) > 0

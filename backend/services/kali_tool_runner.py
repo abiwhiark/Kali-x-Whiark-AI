@@ -276,7 +276,7 @@ TASK_KEYWORD_MAP: dict[str, list[str]] = {
     "dirb":       ["dirb", "directory listing"],
     "whatweb":    ["fingerprint", "tech stack", "cms", "whatweb", "identify"],
     "nuclei":     ["cve", "template", "nuclei", "known vuln", "exposure", "misconfiguration"],
-    "sqlmap":     ["sql", "sqli", "injection", "database", "sqlmap"],
+    "sqlmap":     ["sql", "sqli", "sql injection", "injection", "database", "sqlmap"],
     "hydra":      ["login", "brute force", "ssh brute", "ftp brute", "password spray", "online crack"],
     "john":       ["hash crack", "john", "offline", "shadow", "ntlm", "md5 crack"],
     "hashcat":    ["hashcat", "gpu crack", "password hash", "cracking"],
@@ -290,7 +290,6 @@ TASK_KEYWORD_MAP: dict[str, list[str]] = {
     "testssl":    ["testssl", "tls test", "ssl test"],
     "metasploit": ["exploit", "metasploit", "msf", "meterpreter", "payload"],
     "enum4linux": ["smb", "samba", "enum4linux", "shares", "users"],
-    "sqlmap":     ["sql injection", "sqli"],
     "xssstrike":  ["xss", "cross-site", "xssstrike"],
     "commix":     ["command injection", "commix", "rce"],
     "burpsuite":  ["burp", "web app test", "spider", "intercept"],
@@ -364,55 +363,32 @@ async def run_tool(
     exit_code = -1
 
     async with _SEMAPHORE:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+        from backend.services.process_runner import run_argv
+
+        proc_res = await run_argv(cmd, timeout=timeout)
+        if proc_res.timed_out:
+            timed_out = ToolResult(
+                tool=tool_id, target=target, success=False,
+                command=cmd, exit_code=-1,
+                runtime_seconds=proc_res.runtime,
+                error=proc_res.error or f"Tool timed out after {timeout}s.",
             )
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout
-                )
-                stdout_buf = stdout_bytes.decode("utf-8", errors="replace")
-                stderr_buf = stderr_bytes.decode("utf-8", errors="replace")
-                exit_code = proc.returncode or 0
-                # Several security tools exit non-zero while still printing valid
-                # findings (nikto, gobuster, wpscan, nmap). Discarding their output
-                # because of the exit code is what made real scans look like failures.
-                success = exit_code == 0 or bool(stdout_buf.strip())
-            except asyncio.TimeoutError:
-                proc.kill()
-                # Nothing reads these pipes again; close them while the loop is alive
-                # so the transports are not finalised after it shuts down.
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
-                    if transport is not None:
-                        try:
-                            transport.close()
-                        except Exception:
-                            pass
-                parent = getattr(proc, "_transport", None)
-                if parent is not None:
-                    try:
-                        parent.close()
-                    except Exception:
-                        pass
-                timed_out = ToolResult(
-                    tool=tool_id, target=target, success=False,
-                    command=cmd, exit_code=-1,
-                    runtime_seconds=round(time.monotonic() - start, 2),
-                    error=f"Tool timed out after {timeout}s.",
-                )
-                _EXECUTION_LOG.append(timed_out.to_dict())
-                return timed_out
-        except Exception as exc:
+            _EXECUTION_LOG.append(timed_out.to_dict())
+            return timed_out
+        if proc_res.error:
             return ToolResult(
                 tool=tool_id, target=target, success=False,
                 command=cmd,
-                runtime_seconds=time.monotonic() - start,
-                error=str(exc),
+                runtime_seconds=proc_res.runtime,
+                error=proc_res.error,
             )
+        stdout_buf = proc_res.stdout
+        stderr_buf = proc_res.stderr
+        exit_code = proc_res.exit_code
+        # Several security tools exit non-zero while still printing valid
+        # findings (nikto, gobuster, wpscan, nmap). Discarding their output
+        # because of the exit code is what made real scans look like failures.
+        success = exit_code == 0 or bool(stdout_buf.strip())
 
     runtime = time.monotonic() - start
 

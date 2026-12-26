@@ -163,3 +163,119 @@ def test_executor_returns_evidence_on_hit(tmp_path):
     assert result["flag_count"] == 1
     assert result["evidence"]
     assert "error" not in result
+
+
+# ── binary strings, ZIP inspection, extended & chained decoding ──────────
+
+def test_binary_strings_scanned_when_enabled(tmp_path):
+    b = tmp_path / "sample.bin"
+    b.write_bytes(b"\x7fELF\x02\x01\x00\x00junk\x00flag{in_binary_strings}\x00\xff")
+    report = scan_path(str(b), scan_binaries=True)
+    assert [h.flag for h in report.flags] == ["flag{in_binary_strings}"]
+
+    exec_res = asyncio.run(ctf_flag_hunt_executor({"path": str(b)}))
+    assert exec_res["flag_count"] == 1
+
+
+def test_zip_archive_members_scanned(tmp_path):
+    import zipfile
+    zpath = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("secret/flag.txt", "picoCTF{z1pp3d_fl4g}")
+    report = scan_path(str(zpath), scan_binaries=True)
+    assert [h.flag for h in report.flags] == ["picoCTF{z1pp3d_fl4g}"]
+
+
+def test_extended_and_chained_decoders():
+    import urllib.parse
+
+    # base32
+    b32 = base64.b32encode(b"flag{b32_ok}").decode()
+    assert "flag{b32_ok}" in [h.flag for h in find_flags(b32, decode=True)]
+
+    # binary 8-bit ASCII
+    binary_str = " ".join(f"{ord(c):08b}" for c in "flag{bin_ok}")
+    assert "flag{bin_ok}" in [h.flag for h in find_flags(binary_str, decode=True)]
+
+    # decimal ASCII
+    dec_str = " ".join(str(ord(c)) for c in "flag{dec_ok}")
+    assert "flag{dec_ok}" in [h.flag for h in find_flags(dec_str, decode=True)]
+
+    # Caesar shift +5 (encoding "flag{c43s4r}") -> decode shift +21
+    caesar = "".join(
+        chr((ord(c) - 97 + 5) % 26 + 97) if "a" <= c <= "z" else c
+        for c in "flag{caesar}"
+    )
+    assert "flag{caesar}" in [h.flag for h in find_flags(caesar, decode=True)]
+
+    # chained: url(base64(hex("flag{chain}")))
+    inner_hex = b"flag{chain}".hex()
+    mid_b64 = base64.b64encode(inner_hex.encode()).decode()
+    outer_url = urllib.parse.quote(mid_b64, safe="")
+    hits = find_flags(outer_url, decode=True)
+    assert "flag{chain}" in [h.flag for h in hits]
+
+
+def test_web_hunt_decodes_headers_crawls_links_and_reads_zip(monkeypatch):
+    import io
+    import zipfile
+    from backend.services import ctf as ctf_mod
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("inner.txt", "flag{web_zip}")
+    zip_bytes = zbuf.getvalue()
+
+    b64_hdr = base64.b64encode(b"flag{b64_header}").decode()
+    fake_site = {
+        "http://ctf.local/": (
+            200,
+            {"Content-Type": "text/html", "X-Flag": b64_hdr},
+            b'<a href="/hidden.js">js</a><a href="/src.zip">zip</a>',
+        ),
+        "http://ctf.local/hidden.js": (
+            200,
+            {"Content-Type": "application/javascript"},
+            b"const k = 'flag{crawled_js}';",
+        ),
+        "http://ctf.local/src.zip": (
+            200,
+            {"Content-Type": "application/zip"},
+            zip_bytes,
+        ),
+    }
+
+    def fake_get_raw(url, timeout):
+        return fake_site.get(url, (404, {}, b""))
+
+    monkeypatch.setattr(ctf_mod, "_http_get_raw", fake_get_raw)
+    res = ctf_mod.hunt_web("http://ctf.local", paths=["/"], crawl=True)
+    found = {f["flag"] for f in res["flags"]}
+    assert "flag{b64_header}" in found
+    assert "flag{crawled_js}" in found
+    assert "flag{web_zip}" in found
+
+
+def test_ctf_triage_identifies_elf_embedded_zip_and_flags(tmp_path):
+    from backend.services.ctf import triage_challenge
+
+    # Build a fake ELF with an appended ZIP signature and embedded flag string
+    payload = b"\x7fELF\x02\x01\x00\x00" + b"A" * 32 + b"PK\x03\x04dummy" + b"\x00flag{triaged}\x00"
+    sample = tmp_path / "crackme"
+    sample.write_bytes(payload)
+
+    res = triage_challenge(str(sample))
+    assert res["file_type"] == "ELF binary"
+    assert res["flag_count"] == 1
+    assert res["flags"][0]["flag"] == "flag{triaged}"
+    assert any(s["type"] == "ZIP archive" for s in res["embedded_signatures"])
+    tool_names = {s["tool"] for s in res["recommended_next_steps"]}
+    assert {"checksec", "strings", "radare2", "gdb", "binwalk"} <= tool_names
+
+
+def test_chat_mode_exposes_all_ctf_tools():
+    from backend.services.agent.orchestrator import AgentOrchestrator
+
+    orch = AgentOrchestrator()
+    chat_ids = {t.id for t in orch._get_chat_tools()}
+    assert {"ctf_flag_hunt", "ctf_web_hunt", "ctf_triage"} <= chat_ids

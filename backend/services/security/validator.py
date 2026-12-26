@@ -185,17 +185,12 @@ class SecurityValidator:
         for entry in allowed_lower:
             if "/" in entry or entry.replace(".", "").isdigit():
                 continue
-            if (
-                hostname_lower.endswith("." + entry)
-                or entry.endswith("." + hostname_lower)
-                or (len(hostname_lower) >= 4 and hostname_lower in entry)
-            ):
-                logger.info("Target '%s' allowed via ALLOWED_TARGETS domain match '%s'.", hostname_lower, entry)
+            if hostname_lower.endswith("." + entry):
+                logger.info("Target '%s' allowed via ALLOWED_TARGETS subdomain match '%s'.", hostname_lower, entry)
                 return True, ""
 
         # 3. Check CIDR ranges in ALLOWED_TARGETS
         try:
-            import ipaddress, socket
             ip = ipaddress.ip_address(hostname)
             for allowed_entry in allowed:
                 try:

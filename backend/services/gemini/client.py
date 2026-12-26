@@ -197,14 +197,17 @@ class GeminiClient:
                 # Thought signatures are model-specific — sending model A's signature to model B
                 # always returns HTTP 400 "missing thought_signature" on every fallback attempt.
                 if isinstance(raw_parts, list) and raw_parts and not strip_thought_signatures:
-                    # Strip any thought_signature fields from parts to avoid cross-model errors
-                    call_parts = []
-                    for part in raw_parts:
-                        if isinstance(part, dict):
-                            clean = {k: v for k, v in part.items() if k != "thought_signature"}
-                            call_parts.append(clean)
-                        else:
-                            call_parts.append(part)
+                    # Preserve thought_signature / thoughtSignature when continuing on the same model;
+                    # stripping them triggers HTTP 400 on multi-turn thinking-model tool calls.
+                    call_parts = [dict(part) if isinstance(part, dict) else part for part in raw_parts]
+                elif isinstance(raw_parts, list) and raw_parts and strip_thought_signatures:
+                    # When switching models, strip model-specific thought signatures.
+                    call_parts = [
+                        {k: v for k, v in part.items() if k not in ("thought_signature", "thoughtSignature")}
+                        if isinstance(part, dict)
+                        else part
+                        for part in raw_parts
+                    ]
                 else:
                     call_parts = [{
                         "functionCall": {
@@ -967,35 +970,70 @@ class OllamaClient:
         return result.text
 
 
+# ── SHARED RETRY HELPER ──────────────────────────────────────────────
+
+async def _call_with_backoff(coro_factory, timeout: float = 60.0, max_retries: int = 2):
+    """Retry transient rate-limit / 5xx / timeout errors with exponential backoff."""
+    import asyncio
+
+    delay = 1.0
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return await asyncio.wait_for(coro_factory(), timeout=timeout)
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            transient = (
+                isinstance(exc, asyncio.TimeoutError)
+                or any(tok in msg for tok in ("429", "rate", "quota", "timeout", "502", "503", "504", "overloaded"))
+            )
+            if not transient or attempt >= max_retries:
+                raise
+            await asyncio.sleep(delay)
+            delay *= 2.0
+    assert last_exc is not None
+    raise last_exc
+
+
 # ── OPENAI CLIENT ─────────────────────────────────────────────────────
 
 class OpenAIClient:
-    """OpenAI GPT client."""
+    """OpenAI GPT client with native function calling and transient retries."""
 
     def __init__(self, api_key: str = "", model: str = "gpt-4o-mini") -> None:
         self._model = model
         self._api_key = api_key
         logger.info("OpenAIClient initialized — model=%s", model)
 
-    async def chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[ToolDefinition],
-        system_prompt: str = "",
-        temperature: float = 0.2,
-    ) -> AIResponse:
-        import asyncio
-        import json
-        try:
-            from openai import AsyncOpenAI
-        except ImportError:
-            return AIResponse(text="OpenAI package not installed. Run: pip install openai", provider="openai")
+    @staticmethod
+    def _build_openai_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.id,
+                    "description": t.description,
+                    "parameters": t.input_schema or {"type": "object", "properties": {}},
+                },
+            }
+            for t in tools
+        ]
 
-        client = AsyncOpenAI(api_key=self._api_key)
-        effective_system = _build_json_tools_prompt(tools, system_prompt or "") if tools else (system_prompt or "")
-        oai_messages: list[dict[str, str]] = []
-        if effective_system:
-            oai_messages.append({"role": "system", "content": effective_system})
+    @staticmethod
+    def _build_openai_messages(
+        messages: list[dict[str, Any]],
+        system_prompt: str,
+    ) -> list[dict[str, Any]]:
+        import json
+
+        oai_messages: list[dict[str, Any]] = []
+        if system_prompt:
+            oai_messages.append({"role": "system", "content": system_prompt})
+
+        pending_call_ids: dict[str, list[str]] = {}
+        call_counter = 0
+
         for msg in messages:
             role = msg["role"]
             content = msg.get("content", "")
@@ -1004,23 +1042,92 @@ class OpenAIClient:
             elif role in ("model", "assistant"):
                 oai_messages.append({"role": "assistant", "content": str(content)})
             elif role == "model_function_call":
+                call_counter += 1
+                name = str(msg.get("name", "tool"))
+                call_id = str(msg.get("tool_call_id") or f"call_{call_counter}")
+                pending_call_ids.setdefault(name, []).append(call_id)
                 oai_messages.append({
                     "role": "assistant",
-                    "content": json.dumps({"tool_call": {"name": msg.get("name", ""), "arguments": msg.get("args", {})}}),
+                    "content": None,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(msg.get("args") or {}, default=str),
+                        },
+                    }],
                 })
             elif role == "function_result":
+                name = str(msg.get("name", "tool"))
                 serialized = json.dumps(content, default=str)[:4000]
-                oai_messages.append({
-                    "role": "user",
-                    "content": f"Tool result for `{msg.get('name', 'tool')}`:\n```json\n{serialized}\n```",
-                })
+                ids = pending_call_ids.get(name) or []
+                if ids:
+                    oai_messages.append({
+                        "role": "tool",
+                        "tool_call_id": ids.pop(0),
+                        "content": serialized,
+                    })
+                else:
+                    oai_messages.append({
+                        "role": "user",
+                        "content": f"Tool result for `{name}`:\n```json\n{serialized}\n```",
+                    })
+        return oai_messages
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[ToolDefinition],
+        system_prompt: str = "",
+        temperature: float = 0.2,
+    ) -> AIResponse:
+        import json
+        try:
+            from openai import AsyncOpenAI
+        except ImportError:
+            return AIResponse(text="OpenAI package not installed. Run: pip install openai", provider="openai")
+
+        client = AsyncOpenAI(api_key=self._api_key)
+        oai_messages = self._build_openai_messages(messages, system_prompt or "")
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": oai_messages,
+            "temperature": temperature,
+        }
+        if tools:
+            kwargs["tools"] = self._build_openai_tools(tools)
 
         try:
-            resp = await asyncio.wait_for(
-                client.chat.completions.create(model=self._model, messages=oai_messages, temperature=temperature),
-                timeout=30.0,
+            resp = await _call_with_backoff(
+                lambda: client.chat.completions.create(**kwargs),
+                timeout=60.0,
             )
-            text = resp.choices[0].message.content or ""
+            message = resp.choices[0].message
+            text = message.content or ""
+            tool_calls = getattr(message, "tool_calls", None) or []
+            if tool_calls:
+                tc = tool_calls[0]
+                fn = getattr(tc, "function", None)
+                fc_name = getattr(fn, "name", "") if fn is not None else ""
+                raw_args = getattr(fn, "arguments", "{}") if fn is not None else "{}"
+                if isinstance(raw_args, str):
+                    try:
+                        fc_args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        fc_args = {}
+                elif isinstance(raw_args, dict):
+                    fc_args = raw_args
+                else:
+                    fc_args = {}
+                if fc_name:
+                    return AIResponse(
+                        text=text,
+                        function_call={"name": fc_name, "args": fc_args},
+                        finish_reason="function_call",
+                        provider=f"openai/{self._model}",
+                    )
+
             valid_names = {t.id for t in tools}
             if valid_names:
                 parsed_fc = extract_tool_call_from_text(text, valid_names)
@@ -1049,31 +1156,32 @@ class OpenAIClient:
 # ── ANTHROPIC CLIENT ──────────────────────────────────────────────────
 
 class AnthropicClient:
-    """Anthropic Claude client."""
+    """Anthropic Claude client with native tool_use calling and transient retries."""
 
     def __init__(self, api_key: str = "", model: str = "claude-3-5-haiku-20241022") -> None:
         self._model = model
         self._api_key = api_key
         logger.info("AnthropicClient initialized — model=%s", model)
 
-    async def chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[ToolDefinition],
-        system_prompt: str = "",
-        temperature: float = 0.2,
-    ) -> AIResponse:
-        import asyncio
-        import json
-        try:
-            import anthropic
-        except ImportError:
-            return AIResponse(text="Anthropic package not installed. Run: pip install anthropic", provider="anthropic")
+    @staticmethod
+    def _build_anthropic_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": t.id,
+                "description": t.description,
+                "input_schema": t.input_schema or {"type": "object", "properties": {}},
+            }
+            for t in tools
+        ]
 
-        client = anthropic.AsyncAnthropic(api_key=self._api_key)
-        base_system = system_prompt or "You are Kali AI, an expert cybersecurity assistant."
-        effective_system = _build_json_tools_prompt(tools, base_system) if tools else base_system
-        ant_messages: list[dict[str, str]] = []
+    @staticmethod
+    def _build_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        import json
+
+        ant_messages: list[dict[str, Any]] = []
+        pending_call_ids: dict[str, list[str]] = {}
+        call_counter = 0
+
         for msg in messages:
             role = msg["role"]
             content = msg.get("content", "")
@@ -1082,29 +1190,90 @@ class AnthropicClient:
             elif role in ("model", "assistant"):
                 ant_messages.append({"role": "assistant", "content": str(content)})
             elif role == "model_function_call":
+                call_counter += 1
+                name = str(msg.get("name", "tool"))
+                call_id = str(msg.get("tool_call_id") or f"toolu_{call_counter}")
+                pending_call_ids.setdefault(name, []).append(call_id)
                 ant_messages.append({
                     "role": "assistant",
-                    "content": json.dumps({"tool_call": {"name": msg.get("name", ""), "arguments": msg.get("args", {})}}),
+                    "content": [{
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": name,
+                        "input": msg.get("args") or {},
+                    }],
                 })
             elif role == "function_result":
+                name = str(msg.get("name", "tool"))
                 serialized = json.dumps(content, default=str)[:4000]
-                ant_messages.append({
-                    "role": "user",
-                    "content": f"Tool result for `{msg.get('name', 'tool')}`:\n```json\n{serialized}\n```",
-                })
+                ids = pending_call_ids.get(name) or []
+                if ids:
+                    ant_messages.append({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": ids.pop(0),
+                            "content": serialized,
+                        }],
+                    })
+                else:
+                    ant_messages.append({
+                        "role": "user",
+                        "content": f"Tool result for `{name}`:\n```json\n{serialized}\n```",
+                    })
+        return ant_messages
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[ToolDefinition],
+        system_prompt: str = "",
+        temperature: float = 0.2,
+    ) -> AIResponse:
+        try:
+            import anthropic
+        except ImportError:
+            return AIResponse(text="Anthropic package not installed. Run: pip install anthropic", provider="anthropic")
+
+        client = anthropic.AsyncAnthropic(api_key=self._api_key)
+        base_system = system_prompt or "You are Kali AI, an expert cybersecurity assistant."
+        ant_messages = self._build_anthropic_messages(messages)
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "max_tokens": 4096,
+            "temperature": temperature,
+            "system": base_system,
+            "messages": ant_messages,
+        }
+        if tools:
+            kwargs["tools"] = self._build_anthropic_tools(tools)
 
         try:
-            resp = await asyncio.wait_for(
-                client.messages.create(
-                    model=self._model,
-                    max_tokens=4096,
-                    temperature=temperature,
-                    system=effective_system,
-                    messages=ant_messages,
-                ),
-                timeout=30.0,
+            resp = await _call_with_backoff(
+                lambda: client.messages.create(**kwargs),
+                timeout=60.0,
             )
-            text = resp.content[0].text if resp.content else ""
+            blocks = getattr(resp, "content", None) or []
+            text_parts: list[str] = []
+            for block in blocks:
+                block_type = getattr(block, "type", "")
+                if block_type == "text" and getattr(block, "text", None):
+                    text_parts.append(block.text)
+                elif block_type == "tool_use":
+                    fc_name = getattr(block, "name", "")
+                    fc_input = getattr(block, "input", {})
+                    if fc_name:
+                        return AIResponse(
+                            text="\n".join(text_parts),
+                            function_call={
+                                "name": fc_name,
+                                "args": fc_input if isinstance(fc_input, dict) else {},
+                            },
+                            finish_reason="function_call",
+                            provider=f"anthropic/{self._model}",
+                        )
+
+            text = "\n".join(text_parts)
             valid_names = {t.id for t in tools}
             if valid_names:
                 parsed_fc = extract_tool_call_from_text(text, valid_names)

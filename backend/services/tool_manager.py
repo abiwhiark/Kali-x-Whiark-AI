@@ -614,10 +614,19 @@ def _path_directories() -> list[str]:
     directories = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
     home = os.path.expanduser("~")
     extra = [
-        "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/snap/bin",
-        "/opt", os.path.join(home, ".local", "bin"), os.path.join(home, "go", "bin"),
-        os.path.join(home, ".cargo", "bin"),
+        "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin",
+        "/snap/bin", "/opt", os.path.join(home, ".local", "bin"), os.path.join(home, "go", "bin"),
+        os.path.join(home, ".cargo", "bin"), "/root/go/bin",
     ]
+    # Include /opt/<tool>/bin directories common on Kali Linux installs.
+    if os.path.isdir("/opt"):
+        try:
+            for entry in os.listdir("/opt")[:200]:
+                candidate = os.path.join("/opt", entry, "bin")
+                if os.path.isdir(candidate):
+                    extra.append(candidate)
+        except OSError:
+            pass
     if sys.platform.startswith("win"):
         local = os.environ.get("LOCALAPPDATA", "")
         extra += [
@@ -638,7 +647,7 @@ def _path_directories() -> list[str]:
     return result
 
 
-def list_system_executables(limit: int = 4000) -> list[str]:
+def list_system_executables(limit: int = 20000) -> list[str]:
     """Every executable name that is reachable on this machine.
 
     Used so the tool can tell the operator what the system actually has, not
@@ -662,6 +671,147 @@ def list_system_executables(limit: int = 4000) -> list[str]:
                 else:
                     names.add(entry)
     return sorted(names)
+
+
+_DPKG_DESC_CACHE: dict[str, str] | None = None
+
+
+def _get_dpkg_descriptions() -> dict[str, str]:
+    """Best-effort cached package summary map on Debian/Kali Linux (empty elsewhere)."""
+    global _DPKG_DESC_CACHE
+    if _DPKG_DESC_CACHE is not None:
+        return _DPKG_DESC_CACHE
+    if not sys.platform.startswith("linux") or not shutil.which("dpkg-query"):
+        _DPKG_DESC_CACHE = {}
+        return _DPKG_DESC_CACHE
+    import subprocess
+    desc_map: dict[str, str] = {}
+    try:
+        proc = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Package}\t${binary:Summary}\n"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if "\t" in line:
+                    pkg, summary = line.split("\t", 1)
+                    pkg_clean = pkg.strip().lower()
+                    if pkg_clean and summary.strip():
+                        desc_map[pkg_clean] = summary.strip()
+    except Exception:
+        pass
+    _DPKG_DESC_CACHE = desc_map
+    return desc_map
+
+
+def discover_all_installed_tools(
+    query: str = "",
+    limit: int = 100,
+    resolver: Resolver | None = None,
+) -> dict[str, Any]:
+    """Discover ALL installed tools on this machine (catalogued + uncatalogued Kali binaries).
+
+    Safe, read-only discovery: lets the operator and AI see every executable really
+    present on PATH / Kali tool directories with package descriptions when available.
+    """
+    resolve = resolver or shutil.which
+    q = (query or "").strip().lower()
+    terms = [t for t in re.split(r"\s+", q) if t]
+
+    installed_catalog = scan_installed(resolve)
+    catalog_bin_names: set[str] = set()
+    for spec in CATALOG:
+        for b in spec.binaries:
+            catalog_bin_names.add(b.lower())
+
+    results: list[dict[str, str]] = []
+    # 1. Catalogued tools first (rich metadata)
+    for spec in CATALOG:
+        if spec.id not in installed_catalog:
+            continue
+        entry = {
+            "name": spec.id,
+            "binary": installed_catalog[spec.id]["binary"],
+            "path": installed_catalog[spec.id]["path"],
+            "category": spec.category,
+            "description": spec.description,
+            "source": "catalog",
+        }
+        haystack = f"{entry['name']} {entry['binary']} {entry['category']} {entry['description']}".lower()
+        if not terms or all(term in haystack for term in terms):
+            results.append(entry)
+
+    # 2. All other installed executables on PATH / Kali directories
+    dpkg_desc = _get_dpkg_descriptions()
+    system_bins = list_system_executables()
+    for binary in system_bins:
+        if binary.lower() in catalog_bin_names:
+            continue
+        desc = dpkg_desc.get(binary.lower(), "")
+        haystack = f"{binary} {desc}".lower()
+        if terms and not all(term in haystack for term in terms):
+            continue
+        if len(results) >= max(limit, 1):
+            break
+        resolved_path = resolve(binary) or ""
+        results.append({
+            "name": binary,
+            "binary": binary,
+            "path": resolved_path,
+            "category": "System/Kali",
+            "description": desc or "Installed system executable",
+            "source": "system",
+        })
+
+    total_catalog_installed = len(installed_catalog)
+    return {
+        "query": query,
+        "total_path_executables": len(system_bins),
+        "total_catalog_installed": total_catalog_installed,
+        "returned_count": len(results[:limit]),
+        "tools": results[:limit],
+    }
+
+
+async def inspect_tool_help(tool_name: str, timeout: int = 5) -> dict[str, Any]:
+    """Safely inspect `--help` (or `-h`) output for an installed binary on PATH."""
+    from backend.services.process_runner import run_argv
+
+    name = (tool_name or "").strip()
+    if not name or not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", name):
+        return {"success": False, "tool": name, "error": "Invalid tool binary name."}
+
+    # Allow catalog ids/aliases to resolve to the real binary name.
+    resolved_id = resolve_tool_name(name)
+    candidates = list(CATALOG_BY_ID[resolved_id].binaries) if resolved_id else [name]
+    binary_path = ""
+    binary_name = name
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            binary_path = found
+            binary_name = cand
+            break
+    if not binary_path:
+        return {"success": False, "tool": name, "error": f"Tool '{name}' is not installed on PATH."}
+
+    for flag in ("--help", "-h"):
+        res = await run_argv([binary_path, flag], timeout=max(1, min(timeout, 15)))
+        combined = (res.stdout or res.stderr or "").strip()
+        if combined and not res.timed_out:
+            return {
+                "success": True,
+                "tool": binary_name,
+                "path": binary_path,
+                "flag": flag,
+                "help": combined[:6000],
+            }
+    return {
+        "success": False,
+        "tool": binary_name,
+        "path": binary_path,
+        "error": f"No help output returned by '{binary_name}' (--help / -h).",
+    }
 
 
 def inventory(resolver: Resolver | None = None) -> dict[str, Any]:
@@ -849,37 +999,15 @@ def plan_install(tool_id: str, resolver: Resolver | None = None) -> list[Install
 
 async def _default_exec(command: list[str], timeout: int) -> tuple[int, str, str]:
     """Run an installer and return (exit code, stdout, stderr)."""
-    resolved = command[0]
-    if os.sep not in resolved and not (os.altsep and os.altsep in resolved):
-        found = shutil.which(resolved)
-        if found:
-            resolved = found
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            resolved, *command[1:],
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
-    except FileNotFoundError:
+    from backend.services.process_runner import run_argv
+
+    res = await run_argv(command, timeout=timeout)
+    if res.error and res.exit_code == -1 and "binary not found" in res.error:
         return -1, "", f"installer not found: {command[0]}"
-    except Exception as exc:  # pragma: no cover - platform specific
-        return -1, "", f"{type(exc).__name__}: {exc}"
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        for stream in (proc.stdout, proc.stderr):
-            transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
-            if transport is not None:
-                try:
-                    transport.close()
-                except Exception:
-                    pass
+    if res.timed_out:
         return -9, "", f"installer timed out after {timeout}s"
-    return (proc.returncode if proc.returncode is not None else -1,
-            out.decode("utf-8", errors="replace"), "")
+    combined = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
+    return res.exit_code, combined, ""
 
 
 def search_catalog(query: str, limit: int = 12) -> list[ToolSpec]:

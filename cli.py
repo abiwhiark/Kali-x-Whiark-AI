@@ -557,6 +557,10 @@ def print_help() -> None:
             ("help / ?",                   "Show this help manual"),
             ("tools",                      "List registered AI security tools"),
             ("kali tools",                 "List ALL 28 Kali tools the runner knows"),
+            ("discover [query]",           "Search ALL installed Kali/system executables on PATH"),
+            ("history",                    "List saved assessments in SQLite"),
+            ("report <id> [--format ...]", "Export report: md | html | json | sarif [--out file]"),
+            ("diff <id1> <id2>",           "Compare findings between two saved assessments"),
             ("target <host>",              "Authorize + set a persistent scan target"),
             ("target *",                   "HexStrike Mode — scan ANY target"),
             ("yes / authorized",           "Confirm authorization for current target"),
@@ -1369,9 +1373,19 @@ except ImportError:
     HAS_PROMPT_TOOLKIT = False
 
 
+_HAS_NATIVE_READLINE = os.name != "nt"  # POSIX input() already has cursor keys + history
+_EDITING_DISABLED = False
+
+
 def _make_command_session():
-    """Build the REPL prompt session, or None when line editing is unavailable."""
-    if not HAS_PROMPT_TOOLKIT or not sys.stdin.isatty():
+    """Build the REPL prompt session, or None when line editing is unavailable.
+
+    prompt_toolkit is only worth it on Windows, where input() has no readline. On
+    POSIX the built-in line editor already handles the arrow keys and history.
+    """
+    if not HAS_PROMPT_TOOLKIT or _HAS_NATIVE_READLINE or _EDITING_DISABLED:
+        return None
+    if not sys.stdin.isatty():
         return None
     try:
         return PromptSession(history=InMemoryHistory())
@@ -1379,23 +1393,184 @@ def _make_command_session():
         return None
 
 
+def _interactive_risk_approval(tool_defn, tool_args: dict) -> bool:
+    """Prompt the operator before executing HIGH / CRITICAL risk tools in an interactive TTY."""
+    if not sys.stdin.isatty():
+        return False
+    risk = tool_defn.risk_level.value.upper()
+    args_preview = json.dumps(tool_args, default=str)[:200]
+    rprint(f"\n  [bold yellow]⚠  {risk}-RISK ACTION:[/bold yellow] [cyan]{tool_defn.id}[/cyan]")
+    rprint(f"  [dim]Args: {args_preview}[/dim]")
+    try:
+        ans = input("  Approve execution? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in ("y", "yes")
+
+
+def _print_discovered_tools(query: str = "") -> None:
+    """Search and print ALL installed tools on this machine (catalog + uncatalogued Kali binaries)."""
+    from backend.services import tool_manager as tm
+
+    data = tm.discover_all_installed_tools(query=query, limit=80)
+    header = f"INSTALLED SYSTEM / KALI TOOLS" + (f" — '{query}'" if query else "")
+    if HAS_RICH:
+        console.rule(f"[bold cyan]{header}[/bold cyan]", style="cyan")
+        table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan", border_style="dim")
+        table.add_column("Name", style="cyan bold", no_wrap=True)
+        table.add_column("Source", style="yellow", no_wrap=True)
+        table.add_column("Description", style="white")
+        table.add_column("Path", style="dim")
+        for item in data["tools"]:
+            table.add_row(item["name"], item["source"], item["description"][:70], item["path"])
+        console.print(table)
+    else:
+        print(f"─── {header} ───")
+        for item in data["tools"]:
+            print(f"  {item['name']:<20} [{item['source']}]  {item['description'][:60]}")
+    rprint(
+        f"  [dim]Showing {data['returned_count']} match(es) — "
+        f"{data['total_catalog_installed']} catalogued, "
+        f"{data['total_path_executables']} total executables on PATH.[/dim]\n"
+    )
+
+
+async def _print_history() -> None:
+    """List saved security assessments from SQLite."""
+    from backend.database.db import list_assessments
+
+    rows = await list_assessments(limit=25)
+    if not rows:
+        rprint("  [dim]No saved assessments yet.[/dim]\n")
+        return
+    if HAS_RICH:
+        console.rule("[bold cyan]ASSESSMENT HISTORY[/bold cyan]", style="cyan")
+        table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan", border_style="dim")
+        table.add_column("ID", style="yellow", no_wrap=True)
+        table.add_column("Date (UTC)", style="dim", no_wrap=True)
+        table.add_column("Status", style="cyan", no_wrap=True)
+        table.add_column("Findings", justify="right")
+        table.add_column("Objective", style="white")
+        for a in rows:
+            dt = a.created_at.strftime("%Y-%m-%d %H:%M") if hasattr(a.created_at, "strftime") else str(a.created_at)[:16]
+            table.add_row(a.id[:8], dt, a.status.value, str(len(a.findings)), a.objective[:60])
+        console.print(table)
+    else:
+        for a in rows:
+            print(f"  {a.id[:8]}  {a.status.value:<10}  findings={len(a.findings):<3}  {a.objective[:60]}")
+    rprint("  [dim]Use: report <id> [--format md|html|json|sarif] [--out file]  |  diff <id1> <id2>[/dim]\n")
+
+
+async def _export_assessment_report(raw_args: str) -> None:
+    """Render or save a past assessment in md, html, json, or sarif format."""
+    import shlex
+    from backend.database.db import find_assessment
+    from backend.services.reporting.generator import ReportGenerator
+
+    try:
+        tokens = shlex.split(raw_args)
+    except ValueError:
+        tokens = raw_args.split()
+    if not tokens:
+        rprint("  [yellow]Usage: report <id> [--format md|html|json|sarif] [--out path][/yellow]\n")
+        return
+    assessment_id = tokens[0]
+    fmt = "md"
+    out_path = ""
+    i = 1
+    while i < len(tokens):
+        if tokens[i] in ("--format", "-f") and i + 1 < len(tokens):
+            fmt = tokens[i + 1].lower()
+            i += 2
+        elif tokens[i] in ("--out", "-o") and i + 1 < len(tokens):
+            out_path = tokens[i + 1]
+            i += 2
+        else:
+            i += 1
+    assessment = await find_assessment(assessment_id)
+    if assessment is None:
+        rprint(f"  [red]Assessment not found (or ambiguous prefix):[/red] {assessment_id}\n")
+        return
+    if fmt in ("md", "markdown"):
+        rendered = assessment.report or ReportGenerator.generate_markdown(assessment)
+    elif fmt == "html":
+        rendered = ReportGenerator.generate_html(assessment)
+    elif fmt == "json":
+        rendered = ReportGenerator.generate_json(assessment)
+    elif fmt == "sarif":
+        rendered = ReportGenerator.generate_sarif(assessment)
+    else:
+        rprint(f"  [red]Unsupported format:[/red] {fmt} (use md, html, json, or sarif)\n")
+        return
+    if out_path:
+        Path(out_path).write_text(rendered, encoding="utf-8")
+        rprint(f"  [bold green]✔ Exported {fmt.upper()} report to:[/bold green] [cyan]{out_path}[/cyan]\n")
+    elif fmt == "md" and HAS_RICH:
+        console.print(Markdown(rendered))
+        rprint("")
+    else:
+        print(rendered[:8000])
+        if len(rendered) > 8000:
+            rprint(f"  [dim]... truncated ({len(rendered):,} bytes total). Pass --out file.{fmt} to save.[/dim]")
+        rprint("")
+
+
+async def _diff_assessments_cli(raw_args: str) -> None:
+    """Compare findings between two saved assessments."""
+    from backend.database.db import find_assessment
+    from backend.services.reporting.generator import ReportGenerator
+
+    parts = raw_args.split()
+    if len(parts) < 2:
+        rprint("  [yellow]Usage: diff <older_id> <newer_id>[/yellow]\n")
+        return
+    older = await find_assessment(parts[0])
+    newer = await find_assessment(parts[1])
+    if older is None or newer is None:
+        rprint("  [red]One or both assessment IDs were not found (or ambiguous prefix).[/red]\n")
+        return
+    diff = ReportGenerator.diff_assessments(older, newer)
+    rprint(
+        f"\n  [bold cyan]Diff:[/bold cyan] [yellow]{older.id[:8]}[/yellow] → [yellow]{newer.id[:8]}[/yellow]\n"
+        f"    [red]+ New findings:[/red] {len(diff['new'])}\n"
+        f"    [green]- Resolved findings:[/green] {len(diff['resolved'])}\n"
+        f"    [dim]= Unchanged:[/dim] {len(diff['unchanged'])}"
+    )
+    for f in diff["new"][:15]:
+        rprint(f"    [red]+ [{f.severity.value.upper()}] {f.title} ({f.affected_asset})[/red]")
+    for f in diff["resolved"][:15]:
+        rprint(f"    [green]- [{f.severity.value.upper()}] {f.title} ({f.affected_asset})[/green]")
+    rprint("")
+
+
 def _read_command(session, target_hint: str = "") -> str:
     """Read one command: ←/→ move the cursor, ↑/↓ walk the command history."""
-    if session is None:
-        if HAS_RICH:
-            console.print(
-                f"\n[bold red]KaliAI{target_hint}[/bold red][bold white] ❯ [/bold white]",
-                end="",
+    global _EDITING_DISABLED
+    if session is not None:
+        try:
+            return session.prompt(
+                [
+                    ("", "\n"),
+                    ("bold fg:#ff5555", f"KaliAI{target_hint}"),
+                    ("bold", " ❯ "),
+                ]
             )
-            return input()
-        return input(f"\nKaliAI{target_hint} ❯ ")
-    return session.prompt(
-        [
-            ("", "\n"),
-            ("bold fg:#ff5555", f"KaliAI{target_hint}"),
-            ("bold", " ❯ "),
-        ]
-    )
+        except EOFError:
+            raise
+        except Exception as exc:
+            # A terminal prompt_toolkit cannot drive must not take the REPL down.
+            _EDITING_DISABLED = True
+            rprint(
+                f"[yellow]  Line editing unavailable ({exc.__class__.__name__}: {exc}) — "
+                "falling back to plain input.[/yellow]"
+            )
+    if HAS_RICH:
+        console.print(
+            f"\n[bold red]KaliAI{target_hint}[/bold red][bold white] ❯ [/bold white]",
+            end="",
+        )
+        return input()
+    return input(f"\nKaliAI{target_hint} ❯ ")
 
 
 # ─── Interactive REPL ────────────────────────────────────────────
@@ -1458,6 +1633,25 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
 
         elif lower in ("inventory", "system tools", "tools installed", "tool inventory"):
             _print_inventory()
+            continue
+
+        elif lower in ("discover", "all tools") or lower.startswith(("discover ", "all tools ")):
+            _q = user_input.split(" ", 2)[2].strip() if lower.startswith("all tools ") else (
+                user_input.split(" ", 1)[1].strip() if " " in user_input else ""
+            )
+            _print_discovered_tools(_q)
+            continue
+
+        elif lower in ("history", "assessments", "list assessments"):
+            await _print_history()
+            continue
+
+        elif lower == "report" or lower.startswith("report "):
+            await _export_assessment_report(user_input[6:].strip() if " " in user_input else "")
+            continue
+
+        elif lower == "diff" or lower.startswith("diff "):
+            await _diff_assessments_cli(user_input[4:].strip() if " " in user_input else "")
             continue
 
         elif lower.startswith(("needs ", "tools for ")):
@@ -1704,10 +1898,22 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 rprint("[red]  Usage: attack <URL or host> [deep] [--login user:pass][/red]")
                 continue
             bare_target, _deep_flag, _opts = _parse_attack_line(raw_args)
-            persistent_target = bare_target or raw_args
+            candidate_target = bare_target or raw_args
+            from backend.services.security.consent_gate import ConsentGate, get_consent_gate
+            gate = get_consent_gate()
+            if not gate.is_consented(candidate_target):
+                rprint(f"\n  [bold yellow]⚠️  Authorization required for:[/bold yellow] [cyan]{candidate_target}[/cyan]")
+                rprint("  [dim]Confirm you own this target or have written permission to test it.[/dim]")
+                try:
+                    answer = input("  Proceed? [yes/no]: ")
+                except (EOFError, KeyboardInterrupt):
+                    answer = "no"
+                if not ConsentGate.parse_user_answer(answer):
+                    rprint("  [yellow]Cancelled — target not authorized.[/yellow]\n")
+                    continue
+                gate.grant_consent(candidate_target, acknowledgement=answer.strip() or "yes")
+            persistent_target = candidate_target
             orchestrator.authorize_target(persistent_target)
-            from backend.services.security.consent_gate import get_consent_gate
-            get_consent_gate().grant_consent(persistent_target, acknowledgement="attack command")
             await _run_live_attack(raw_args)
             continue
 
@@ -1722,7 +1928,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 from backend.services.agent.orchestrator import AgentOrchestrator
                 from backend.core.config import reload_settings
                 reload_settings()
-                orchestrator = AgentOrchestrator()
+                orchestrator = AgentOrchestrator(approval_callback=_interactive_risk_approval)
                 provider_disp = get_active_provider(cfg).upper()
                 model_disp = get_model_name(cfg, orchestrator)
                 rprint(f"\n  [bold green]✔ Active AI:[/bold green] [cyan]{provider_disp}[/cyan] ([yellow]{model_disp}[/yellow])")
@@ -1743,7 +1949,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 cfg["active"] = "ollama"
                 cfg["ollama_model"] = ollama_model
                 save_config(cfg)
-                orchestrator = AgentOrchestrator()
+                orchestrator = AgentOrchestrator(approval_callback=_interactive_risk_approval)
                 rprint(f"\n  [bold green]✔ Switched to Local Ollama:[/bold green] [yellow]{ollama_model}[/yellow]")
                 rprint("  [dim]Type a prompt to chat or any shell command (e.g. ollama list).[/dim]\n")
             except Exception as _oe:
@@ -1785,7 +1991,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 cfg["active"] = p
                 cfg[f"{p}_model"] = new_model
                 save_config(cfg)
-                orchestrator = AgentOrchestrator()
+                orchestrator = AgentOrchestrator(approval_callback=_interactive_risk_approval)
                 rprint(f"[green]  ✔  Switched live to: [cyan]{p.upper()}[/cyan] ([yellow]{new_model}[/yellow])[/green]")
             except Exception as _me:
                 rprint(f"  [red]Model switch error:[/red] {_me}")
@@ -1810,7 +2016,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 from backend.core.config import reload_settings
                 reload_settings()
                 from backend.services.agent.orchestrator import AgentOrchestrator
-                orchestrator = AgentOrchestrator()
+                orchestrator = AgentOrchestrator(approval_callback=_interactive_risk_approval)
                 new_provider = get_active_provider(cfg).upper()
                 new_model = get_model_name(cfg, orchestrator)
                 rprint(f"\n  [bold green]✔ Active AI:[/bold green] [cyan]{new_provider}[/cyan] ([yellow]{new_model}[/yellow])")
@@ -1821,7 +2027,7 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
                 rprint(f"  [yellow]Setup wizard error: {_re_err}[/yellow]")
                 cfg = setup_provider(cfg)
                 from backend.services.agent.orchestrator import AgentOrchestrator
-                orchestrator = AgentOrchestrator()
+                orchestrator = AgentOrchestrator(approval_callback=_interactive_risk_approval)
             continue
 
         # ── Direct Shell Command Routing (after built-ins, before AI) ──────
@@ -1952,7 +2158,7 @@ async def main() -> None:
         rprint("[dim]Make sure you're running from the project root directory.[/dim]")
         sys.exit(1)
 
-    orchestrator = AgentOrchestrator()
+    orchestrator = AgentOrchestrator(approval_callback=_interactive_risk_approval)
     provider = get_active_provider(cfg)
 
     # Kick off background OSINT data refresh (WhatsMyName + OSINT-Framework cache)

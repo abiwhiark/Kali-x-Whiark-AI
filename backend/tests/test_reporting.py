@@ -38,3 +38,4 @@ def test_markdown_report_generation():
     assert "127.0.0.1:3306" in report
     assert "Firewall access to private IPs only." in report
     assert "Remediation Roadmap" in report
+    assert "`HIGH RISK`" in report

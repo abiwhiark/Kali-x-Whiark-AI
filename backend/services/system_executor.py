@@ -81,22 +81,10 @@ def _is_safe_command(cmd: str) -> bool:
 
 
 def _close_pipes(proc: asyncio.subprocess.Process) -> None:
-    """Close the pipe transports of a subprocess that will not be read again.
+    """Delegate pipe cleanup to the shared process runner."""
+    from backend.services.process_runner import close_process_pipes
 
-    asyncio exposes no public close() on a Process, so this reaches for the
-    transport behind each stream (and the subprocess transport that owns them).
-    It must run while the event loop is still alive.
-    """
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
-        if transport is not None:
-            with contextlib.suppress(Exception):
-                transport.close()
-
-    parent = getattr(proc, "_transport", None)
-    if parent is not None:
-        with contextlib.suppress(Exception):
-            parent.close()
+    close_process_pipes(proc)
 
 
 async def run_system_command(
@@ -108,48 +96,20 @@ async def run_system_command(
     Execute a real OS command and return its output.
     Used for 'what is my ip', 'show system info', direct terminal commands, etc.
     """
-    start = time.monotonic()
-    try:
-        # Use shell=True for natural command strings (ip a, ipconfig /all, etc.)
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            stdout = stdout_b.decode("utf-8", errors="replace").strip()
-            stderr = stderr_b.decode("utf-8", errors="replace").strip()
-            code = proc.returncode or 0
-            return SysCommandResult(
-                command=command, stdout=stdout, stderr=stderr,
-                exit_code=code, success=(code == 0),
-                runtime=round(time.monotonic() - start, 2),
-            )
-        except asyncio.TimeoutError:
-            # communicate() was cancelled by the timeout, so nothing will read
-            # these pipes again. Close them here, while the loop is alive:
-            # leaving them open produced the unraisable "unclosed transport" /
-            # "Event loop is closed" errors from BaseSubprocessTransport.__del__.
-            # proc.wait() is deliberately not awaited — on Windows it only
-            # resolves once every inherited pipe handle closes, so a surviving
-            # grandchild would stall the caller for its full runtime.
-            proc.kill()
-            _close_pipes(proc)
-            return SysCommandResult(
-                command=command, stdout="", stderr="",
-                exit_code=-1, success=False,
-                runtime=round(time.monotonic() - start, 2),
-                error=f"Command timed out after {timeout}s",
-            )
-    except Exception as e:
-        return SysCommandResult(
-            command=command, stdout="", stderr="",
-            exit_code=-1, success=False,
-            runtime=round(time.monotonic() - start, 2),
-            error=str(e),
-        )
+    from backend.services.process_runner import run_shell
+
+    proc_res = await run_shell(command, timeout=timeout, cwd=cwd)
+    stdout = proc_res.stdout.strip()
+    stderr = proc_res.stderr.strip()
+    return SysCommandResult(
+        command=command,
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=proc_res.exit_code,
+        success=proc_res.success,
+        runtime=proc_res.runtime,
+        error=proc_res.error,
+    )
 
 
 # ─── Smart OS Query Router ────────────────────────────────────────────────────
@@ -402,12 +362,14 @@ _INTERACTIVE_BINARIES: set[str] = {
 }
 
 _DANGEROUS_AI_PATTERNS: list[tuple[str, str]] = [
-    (r"(?:^|[;&|\s])rm\s+-[^\s]*r[^\s]*f[^\s]*\s+/(?:\s|$|\*)", "Refusing destructive recursive deletion of root filesystem."),
-    (r"(?:^|[;&|\s])rm\s+-[^\s]*f[^\s]*r[^\s]*\s+/(?:\s|$|\*)", "Refusing destructive recursive deletion of root filesystem."),
+    (r"(?:^|[;&|\s])rm\s+(?:-[^\s]*r[^\s]*f[^\s]*|-[^\s]*f[^\s]*r[^\s]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)(?:\s+--no-preserve-root)?\s+(?:/|~|\$HOME)(?:\s|$|\*)", "Refusing destructive recursive deletion of root or home directory."),
+    (r"(?:^|[;&|\s])chmod\s+(?:-R|--recursive)\s+777\s+/(?:\s|$|\*)", "Refusing recursive world-writable chmod on root filesystem."),
+    (r"(?:^|[;&|\s])(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z)?sh(?:\s|$)", "Refusing remote pipe-to-shell command from AI tool."),
     (r"(?:^|[;&|\s])mkfs(?:\.\w+)?\s+", "Refusing filesystem format command (mkfs)."),
     (r"(?:^|[;&|\s])dd\s+.*\bof=/dev/(?:sd|hd|nvme|vd|mmcblk)", "Refusing raw disk write command (dd to block device)."),
     (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:", "Refusing fork bomb pattern."),
     (r"(?:^|[;&|\s])(?:shutdown|reboot|poweroff|halt)(?:\s|$)", "Refusing system power/reboot command from AI tool."),
+    (r"(?:^|[;&|\s])sudo\s+", "Refusing privilege escalation (sudo) from AI tool — tell the user to run it manually."),
 ]
 
 

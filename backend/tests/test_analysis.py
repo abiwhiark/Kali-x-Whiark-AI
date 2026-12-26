@@ -120,3 +120,29 @@ def test_risk_score_calculation():
     assert score_data["breakdown"]["critical"] == 1
     assert score_data["breakdown"]["medium"] == 1
     assert score_data["total_findings"] == 2
+
+
+def test_risk_rating_follows_the_worst_confirmed_finding():
+    """One confirmed HIGH finding is high risk, not low risk."""
+    high = Finding(
+        title="Reflected XSS", severity=Severity.HIGH, confidence=Confidence.CONFIRMED,
+        category="Injection", affected_asset="http://127.0.0.1/", description="",
+    )
+    high_only = FindingCorrelator.calculate_risk_score([high])
+    assert high_only["rating"] == "HIGH RISK"
+    assert high_only["score"] >= 70
+
+    critical = Finding(
+        title="Command injection", severity=Severity.CRITICAL, confidence=Confidence.CONFIRMED,
+        category="Injection", affected_asset="127.0.0.1", description="",
+    )
+    crit_only = FindingCorrelator.calculate_risk_score([critical])
+    assert crit_only["rating"] == "CRITICAL RISK"
+    assert crit_only["score"] >= 90
+
+    low = Finding(
+        title="Server banner", severity=Severity.LOW, confidence=Confidence.CONFIRMED,
+        category="Disclosure", affected_asset="127.0.0.1", description="",
+    )
+    assert FindingCorrelator.calculate_risk_score([low])["rating"] == "LOW RISK"
+    assert FindingCorrelator.calculate_risk_score([])["rating"] == "INFORMATIONAL / SECURE"

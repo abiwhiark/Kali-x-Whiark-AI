@@ -274,7 +274,8 @@ def test_start_zap_daemon_waits_until_the_api_answers(monkeypatch, fake_popen, n
     assert cmd[0] == "/usr/bin/zaproxy"
     assert "-daemon" in cmd
     assert cmd[cmd.index("-port") + 1] == str(zs.ZAP_PORT)
-    assert "api.key=kali-ai-zap" in cmd
+    assert f"api.key={zs.ZAP_API_KEY}" in cmd
+    assert "api.addrs.addr.name=^(127\\.0\\.0\\.1|localhost)$" in cmd
     assert "view.mode=attack" in cmd
     assert fake_popen[0].kwargs["start_new_session"] is True
 
@@ -353,7 +354,7 @@ def test_zap_get_sends_the_api_key(monkeypatch):
 
     assert payload == {"scan": "1"}
     assert captured["url"].startswith(f"{zs.ZAP_API_BASE}/spider/action/scan?")
-    assert "apikey=kali-ai-zap" in captured["url"]
+    assert f"apikey={zs.ZAP_API_KEY}" in captured["url"]
     assert "url=http%3A%2F%2Fexample.com" in captured["url"]
     assert captured["timeout"] == 10
 

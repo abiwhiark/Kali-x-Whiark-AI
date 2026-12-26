@@ -28,7 +28,7 @@ from backend.models.schemas import (
     ToolCallRequest, ToolCallResult,
 )
 from backend.services.ctf import (
-    ctf_flag_hunt_executor, ctf_web_hunt_executor,
+    ctf_flag_hunt_executor, ctf_web_hunt_executor, ctf_triage_executor,
 )
 
 # Type alias for tool executor functions
@@ -224,7 +224,7 @@ def _os_guess_from_ports(ports: list[dict[str, Any]]) -> str:
     return "Unknown"
 
 
-async def _mock_nmap(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_nmap(args: dict[str, Any]) -> dict[str, Any]:
     """Real TCP connect scan with banner grabbing (used when nmap is absent)."""
     from backend.services.python_scanner import tcp_port_scan
 
@@ -253,7 +253,7 @@ async def _mock_nmap(args: dict[str, Any]) -> dict[str, Any]:
 
 
 
-async def _mock_whatweb(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_whatweb(args: dict[str, Any]) -> dict[str, Any]:
     """Real HTTP fingerprinting (headers, generator, body signatures)."""
     from backend.services.python_scanner import base_url, detect_technologies, probe_http
 
@@ -281,7 +281,7 @@ async def _mock_whatweb(args: dict[str, Any]) -> dict[str, Any]:
 
 
 
-async def _mock_nuclei(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_nuclei(args: dict[str, Any]) -> dict[str, Any]:
     """Real misconfiguration/exposure checks in Nuclei's output shape."""
     from backend.services.python_scanner import (
         base_url, exposed_files, probe_http, security_header_findings,
@@ -340,7 +340,7 @@ async def _mock_nuclei(args: dict[str, Any]) -> dict[str, Any]:
 
 
 
-async def _mock_nikto(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_nikto(args: dict[str, Any]) -> dict[str, Any]:
     """Real web-server hygiene checks in Nikto's output shape."""
     from backend.services.python_scanner import (
         base_url, exposed_files, probe_http, security_header_findings,
@@ -398,7 +398,7 @@ async def _mock_nikto(args: dict[str, Any]) -> dict[str, Any]:
 
 
 
-async def _mock_sslyze(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_sslyze(args: dict[str, Any]) -> dict[str, Any]:
     """Real TLS handshake audit (protocols, cipher, certificate)."""
     from backend.services.python_scanner import tls_audit
 
@@ -451,7 +451,7 @@ async def _mock_sslyze(args: dict[str, Any]) -> dict[str, Any]:
 
 
 
-async def _mock_zap(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_zap(args: dict[str, Any]) -> dict[str, Any]:
     """Real passive web checks in ZAP's alert shape."""
     from backend.services.python_scanner import base_url, probe_http, security_header_findings
 
@@ -492,7 +492,7 @@ async def _mock_zap(args: dict[str, Any]) -> dict[str, Any]:
 
 
 
-async def _mock_gobuster(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_gobuster(args: dict[str, Any]) -> dict[str, Any]:
     """Real wordlist content discovery (used when gobuster is absent)."""
     from backend.services.python_scanner import base_url, discover_content
 
@@ -553,7 +553,7 @@ async def _real_nmap(args: dict[str, Any]) -> dict[str, Any]:
         stderr_output = stderr.decode(errors="replace")
     except Exception as e:
         logger.warning("Failed executing nmap binary '%s': %s. Falling back to socket engine.", nmap_bin, e)
-        return await _mock_nmap(args)
+        return await _builtin_nmap(args)
 
     elapsed = round(time.monotonic() - start_time, 2)
     ports = []
@@ -610,7 +610,7 @@ async def _real_whatweb(args: dict[str, Any]) -> dict[str, Any]:
     raw = stdout.strip()
     if code != 0 and not raw:
         logger.warning("whatweb failed (%s); using the Python fingerprint engine.", stderr[:200])
-        return await _mock_whatweb(args)
+        return await _builtin_whatweb(args)
 
     technologies = []
     headers = {}
@@ -640,7 +640,7 @@ async def _real_whatweb(args: dict[str, Any]) -> dict[str, Any]:
     if not technologies:
         # whatweb parsed nothing usable - run the real Python fingerprint rather
         # than reporting an empty technology list for a live host.
-        fallback = await _mock_whatweb(args)
+        fallback = await _builtin_whatweb(args)
         if fallback.get("technologies"):
             return fallback
 
@@ -674,7 +674,7 @@ async def _real_nuclei(args: dict[str, Any]) -> dict[str, Any]:
     raw = stdout
     if code != 0 and not raw.strip():
         logger.warning("nuclei failed (%s); running the built-in checks.", stderr[:200])
-        return await _mock_nuclei(args)
+        return await _builtin_nuclei(args)
 
     vulnerabilities = []
     total_requests = 0
@@ -696,7 +696,7 @@ async def _real_nuclei(args: dict[str, Any]) -> dict[str, Any]:
             pass
 
     if not vulnerabilities and not raw.strip():
-        return await _mock_nuclei(args)
+        return await _builtin_nuclei(args)
 
     return {
         "tool": "nuclei",
@@ -718,46 +718,15 @@ async def _run_tool_subprocess(
     timeout: int = 120,
     input_data: bytes | None = None,
 ) -> tuple[str, str, int]:
-    """Generic subprocess runner; returns (stdout, stderr, returncode)."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.PIPE if input_data else None,
-        )
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(input=input_data), timeout=timeout
-        )
-        return (
-            stdout_b.decode(errors="replace"),
-            stderr_b.decode(errors="replace"),
-            proc.returncode or 0,
-        )
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        # Nothing will read these pipes again: close them while the loop is still
-        # alive, otherwise the transports are finalised after it closes and emit
-        # "Event loop is closed" / "unclosed transport" errors.
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
-            if transport is not None:
-                try:
-                    transport.close()
-                except Exception:
-                    pass
-        parent = getattr(proc, "_transport", None)
-        if parent is not None:
-            try:
-                parent.close()
-            except Exception:
-                pass
+    """Generic subprocess runner delegating to the shared process runner."""
+    from backend.services.process_runner import run_argv
+
+    res = await run_argv(cmd, timeout=timeout, input_data=input_data)
+    if res.timed_out:
         return ("", f"Command timed out after {timeout}s", -1)
-    except Exception as exc:
-        return ("", str(exc), -1)
+    if res.error and res.exit_code == -1:
+        return (res.stdout, res.stderr or res.error, -1)
+    return (res.stdout, res.stderr, res.exit_code)
 
 
 # ── Nikto ──────────────────────────────────────────────────────────────────────
@@ -779,7 +748,7 @@ async def _real_nikto(args: dict[str, Any]) -> dict[str, Any]:
             findings.append({"description": desc, "uri": "/", "method": "GET", "id": "nikto"})
     if not findings and code != 0:
         logger.warning("nikto failed (%s); running the built-in web checks.", stderr[:200])
-        return await _mock_nikto(args)
+        return await _builtin_nikto(args)
 
     return {
         "tool": "nikto", "mock": False, "target": target,
@@ -788,11 +757,11 @@ async def _real_nikto(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_nikto_real_fallback(args: dict[str, Any]) -> dict[str, Any]:
-    """Nikto mock + try real binary."""
+async def _builtin_nikto_real_fallback(args: dict[str, Any]) -> dict[str, Any]:
+    """Nikto built-in fallback + try real binary."""
     if _find_binary("nikto"):
         return await _real_nikto(args)
-    return await _mock_nikto(args)
+    return await _builtin_nikto(args)
 
 
 # ── Gobuster ───────────────────────────────────────────────────────────────────
@@ -835,7 +804,7 @@ async def _real_gobuster(args: dict[str, Any]) -> dict[str, Any]:
             })
     if not discovered and code != 0:
         logger.warning("gobuster failed (%s); running built-in content discovery.", stderr[:200])
-        return await _mock_gobuster(args)
+        return await _builtin_gobuster(args)
 
     return {
         "tool": "gobuster", "mock": False, "target": target,
@@ -903,22 +872,31 @@ async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
     flags = args.get("flags", [])
     if isinstance(flags, str):
         flags = flags.split()
+    safe_flags: list[str] = []
+    for tok in flags:
+        t = str(tok)
+        if any(c in t for c in ("\n", "\r", "\x00")) or t.startswith("--eval"):
+            continue
+        safe_flags.append(t)
+    flags = safe_flags
     start = time.monotonic()
 
     # Check if sqlmap is actually installed
     if not _find_binary("sqlmap"):
         # sqlmap is missing, but the target can still be tested for real.
         logger.info("sqlmap not found; running the built-in SQL injection probes.")
-        return await _mock_sqlmap(args)
+        return await _builtin_sqlmap(args)
 
     # Professional pentest defaults: --level=3 covers more injection points,
     # --risk=2 enables time-based blind, --forms auto-tests HTML forms,
     # --crawl=2 spiders the site to find injectable endpoints.
+    import tempfile
+    sqlmap_out_dir = tempfile.mkdtemp(prefix="kali_ai_sqlmap_")
     cmd = [
         "sqlmap", "-u", url, "--batch",
         "--level=3", "--risk=2",
         "--forms", "--crawl=2",
-        "--output-dir=/tmp/sqlmap_kali_ai",
+        f"--output-dir={sqlmap_out_dir}",
         "--threads=4",
         "--random-agent",
     ] + flags
@@ -947,7 +925,7 @@ async def _real_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_sqlmap(args: dict[str, Any]) -> dict[str, Any]:
     """Real, dependency-free SQL injection detection (used when sqlmap is absent)."""
     from backend.services.python_scanner import base_url, sqli_probe
 
@@ -1000,7 +978,7 @@ async def _real_hydra(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_hydra(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_hydra(args: dict[str, Any]) -> dict[str, Any]:
     """Report honestly: online brute force needs hydra. Still verify the port is open."""
     from backend.services.python_scanner import check_ports, host_of
 
@@ -1058,7 +1036,7 @@ async def _real_wpscan(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_wpscan(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_wpscan(args: dict[str, Any]) -> dict[str, Any]:
     """Real WordPress fingerprinting and user enumeration."""
     from backend.services.python_scanner import base_url, wordpress_scan
 
@@ -1087,7 +1065,7 @@ async def _real_subfinder(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_subfinder(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_subfinder(args: dict[str, Any]) -> dict[str, Any]:
     """Real passive (crt.sh) + active (DNS) subdomain enumeration."""
     from backend.services.python_scanner import enumerate_subdomains
 
@@ -1124,7 +1102,7 @@ async def _real_amass(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_amass(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_amass(args: dict[str, Any]) -> dict[str, Any]:
     """Real subdomain enumeration (same engine as the subfinder fallback)."""
     from backend.services.python_scanner import enumerate_subdomains
 
@@ -1170,7 +1148,7 @@ async def _real_dirb(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_dirb(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_dirb(args: dict[str, Any]) -> dict[str, Any]:
     """Real content discovery (used when dirb is absent)."""
     from backend.services.python_scanner import base_url, discover_content
 
@@ -1229,7 +1207,7 @@ async def _real_masscan(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_masscan(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_masscan(args: dict[str, Any]) -> dict[str, Any]:
     """Real TCP port scan; honours a simple 'start-end' port range argument."""
     from backend.services.python_scanner import STANDARD_PORTS, tcp_port_scan
 
@@ -1283,7 +1261,7 @@ async def _real_enum4linux(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_enum4linux(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_enum4linux(args: dict[str, Any]) -> dict[str, Any]:
     """Check whether SMB is actually exposed; no share/user guessing without a real tool."""
     from backend.services.python_scanner import check_ports, host_of
 
@@ -1332,7 +1310,7 @@ async def _real_fierce(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_fierce(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_fierce(args: dict[str, Any]) -> dict[str, Any]:
     """Real DNS discovery via certificate transparency plus DNS brute force."""
     from backend.services.python_scanner import enumerate_subdomains
 
@@ -1379,7 +1357,7 @@ async def _real_dnsrecon(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_dnsrecon(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_dnsrecon(args: dict[str, Any]) -> dict[str, Any]:
     """Real DNS record enumeration over DNS-over-HTTPS."""
     from backend.services.python_scanner import dns_records
 
@@ -1427,7 +1405,7 @@ async def _real_curl_probe(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _mock_curl_probe(args: dict[str, Any]) -> dict[str, Any]:
+async def _builtin_curl_probe(args: dict[str, Any]) -> dict[str, Any]:
     """Real HTTP probe using Python's HTTP client (used when curl is absent)."""
     from backend.services.python_scanner import base_url, probe_http
 
@@ -1485,7 +1463,7 @@ async def _real_zap(args: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         pass
     if not alerts and code != 0:
-        return await _mock_zap(args)
+        return await _builtin_zap(args)
     return {
         "tool": "owasp_zap", "mock": False, "target": target,
         "scan_type": scan_type, "alerts": alerts,
@@ -1631,6 +1609,28 @@ def _pick_executor(
 # ──────────────────────────────────────────────
 # REGISTRY FACTORY
 # ──────────────────────────────────────────────
+
+# Backwards-compatible aliases (all fallbacks run real built-in probes)
+_mock_nmap = _builtin_nmap
+_mock_whatweb = _builtin_whatweb
+_mock_nuclei = _builtin_nuclei
+_mock_nikto = _builtin_nikto
+_mock_nikto_real_fallback = _builtin_nikto_real_fallback
+_mock_sslyze = _builtin_sslyze
+_mock_zap = _builtin_zap
+_mock_gobuster = _builtin_gobuster
+_mock_sqlmap = _builtin_sqlmap
+_mock_hydra = _builtin_hydra
+_mock_wpscan = _builtin_wpscan
+_mock_subfinder = _builtin_subfinder
+_mock_amass = _builtin_amass
+_mock_dirb = _builtin_dirb
+_mock_masscan = _builtin_masscan
+_mock_enum4linux = _builtin_enum4linux
+_mock_fierce = _builtin_fierce
+_mock_dnsrecon = _builtin_dnsrecon
+_mock_curl_probe = _builtin_curl_probe
+
 
 def create_registry() -> ToolRegistry:
     """
@@ -2424,6 +2424,36 @@ def create_registry() -> ToolRegistry:
         ctf_web_hunt_executor,
     )
 
+    registry.register(
+        ToolDefinition(
+            id="ctf_triage",
+            name="CTF Challenge Triage & Multi-Step Planner",
+            description=(
+                "Performs multi-step local CTF analysis on a file or directory: identifies file "
+                "type via magic bytes, computes SHA-256 and Shannon entropy, scans text/binary "
+                "strings and ZIP members for flags (with chained base64/base32/hex/URL/binary/"
+                "decimal/Caesar decoding), detects embedded file signatures, extracts hash/JWT "
+                "clues, and returns the exact installed-vs-missing Kali tool plan (checksec, "
+                "radare2, gdb, ghidra, exiftool, zsteg, steghide, binwalk, tshark, etc.)."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Local file or directory path for the CTF challenge.",
+                    },
+                },
+                "required": ["path"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=120,
+        ),
+        ctf_triage_executor,
+    )
+
     # ── Self-installation: inventory, gap analysis, tool installation ────────
     registry.register(
         ToolDefinition(
@@ -2507,6 +2537,64 @@ def create_registry() -> ToolRegistry:
             timeout=900,
         ),
         _executor_tool_install,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="discover_kali_tools",
+            name="Discover All Installed Kali/System Tools",
+            description=(
+                "Searches ALL executables installed on this machine — both catalogued security "
+                "tools and uncatalogued Kali Linux binaries on PATH / /opt / ~/go/bin — returning "
+                "real paths and Debian/Kali package descriptions. Use this to find any installed "
+                "tool even when it has no dedicated wrapper."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional keyword filter (e.g. 'smb', 'dns', 'wifi', 'forensic', 'yara'). Empty lists top installed tools.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max tools to return (default 50, max 200).",
+                    },
+                },
+                "required": [],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=30,
+        ),
+        _executor_discover_kali_tools,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="tool_help",
+            name="Inspect Installed Tool Help",
+            description=(
+                "Safely runs `<binary> --help` (or `-h`) on any installed CLI tool on PATH so you "
+                "can check its real flags and usage before executing it."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "tool": {
+                        "type": "string",
+                        "description": "Binary name or catalog alias (e.g. 'ffuf', 'feroxbuster', 'tshark').",
+                    },
+                },
+                "required": ["tool"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=20,
+        ),
+        _executor_tool_help,
     )
 
     return registry
@@ -2740,6 +2828,13 @@ async def _real_sqlmap_exploit(args: dict[str, Any]) -> dict[str, Any]:
     flags = args.get("flags", [])
     if isinstance(flags, str):
         flags = flags.split()
+    safe_flags: list[str] = []
+    for tok in flags:
+        t = str(tok)
+        if any(c in t for c in ("\n", "\r", "\x00")) or t.startswith("--eval"):
+            continue
+        safe_flags.append(t)
+    flags = safe_flags
     start = time.monotonic()
 
     # ── STEP 0: Pre-flight reachability check ──────────────────────────────────
@@ -2779,13 +2874,15 @@ async def _real_sqlmap_exploit(args: dict[str, Any]) -> dict[str, Any]:
         return py_result
 
     # ── STEP 3: Build sqlmap command ───────────────────────────────────────────
+    import tempfile
+    sqlmap_out_dir = tempfile.mkdtemp(prefix="kali_ai_sqlmap_")
     base_cmd = [
         "sqlmap", "-u", url, "--batch",
         "--level=3", "--risk=2",
         "--forms", "--crawl=2",
         "--threads=4", "--random-agent",
         "--retry=3", "--timeout=10",
-        "--output-dir=/tmp/sqlmap_kali_ai",
+        f"--output-dir={sqlmap_out_dir}",
     ]
 
     action_flags: list[str] = []
@@ -2806,8 +2903,9 @@ async def _real_sqlmap_exploit(args: dict[str, Any]) -> dict[str, Any]:
     stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=300)
     elapsed = round(time.monotonic() - start, 2)
 
-    # ── STEP 4: If no results on discovered URL, retry with common endpoints ───
-    if code != 0 or ("no parameter(s) found" in stdout.lower() or "critical" in stdout.lower()):
+    # ── STEP 4: If no parameters found / failed without SQLi, retry common endpoints ───
+    sqli_found_early = "sqlmap identified" in stdout.lower()
+    if not sqli_found_early and (code != 0 or "no parameter(s) found" in stdout.lower()):
         retried_url = None
         for path in COMMON_INJECTABLE_PATHS:
             if path in url:
@@ -2824,7 +2922,7 @@ async def _real_sqlmap_exploit(args: dict[str, Any]) -> dict[str, Any]:
                          "--level=5", "--risk=3", "--dbs",
                          "--threads=4", "--random-agent",
                          "--retry=2", "--timeout=10",
-                         "--output-dir=/tmp/sqlmap_kali_ai"]
+                         f"--output-dir={sqlmap_out_dir}"]
             retry_stdout, retry_stderr, retry_code = await _run_tool_subprocess(retry_cmd, timeout=240)
             if len(retry_stdout) > len(stdout):
                 stdout = retry_stdout + "\n[RETRY on " + retried_url + "]\n" + stdout
@@ -2870,25 +2968,44 @@ async def _real_metasploit(args: dict[str, Any]) -> dict[str, Any]:
             "hint": "On Kali: sudo apt update && sudo apt install metasploit-framework",
         }
 
-    # Build resource script
+    # Build resource script (reject control chars/newlines/semicolons to avoid rc injection)
+    import re as _re
+    def _msf_safe(val: Any) -> str:
+        s = str(val)
+        if any(ch in s for ch in ("\n", "\r", ";", "\x00")):
+            raise ValueError(f"Unsafe character in Metasploit parameter: {s!r}")
+        return s
+
     host = _clean_target_for_network_scan(target)
-    resource_lines = []
-    if module:
-        resource_lines.append(f"use {module}")
-        resource_lines.append(f"set RHOSTS {host}")
-        for k, v in options.items():
-            resource_lines.append(f"set {k.upper()} {v}")
-        resource_lines.append(action)
-    elif extra_commands:
-        resource_lines.extend(extra_commands.splitlines())
-    else:
-        # Default: run a basic TCP portscan via auxiliary
-        resource_lines = [
-            f"use auxiliary/scanner/portscan/tcp",
-            f"set RHOSTS {host}",
-            "set PORTS 21,22,23,25,80,443,3306,5432,8080",
-            "run",
-        ]
+    try:
+        host = _msf_safe(host)
+        if action not in ("run", "check", "info"):
+            action = "run"
+        resource_lines = []
+        if module:
+            mod_clean = _msf_safe(module)
+            if not _re.match(r"^[a-zA-Z0-9_./-]+$", mod_clean):
+                raise ValueError(f"Invalid Metasploit module name: {mod_clean!r}")
+            resource_lines.append(f"use {mod_clean}")
+            resource_lines.append(f"set RHOSTS {host}")
+            for k, v in (options or {}).items():
+                key_clean = _msf_safe(k).upper()
+                if not _re.match(r"^[A-Z0-9_]+$", key_clean):
+                    raise ValueError(f"Invalid Metasploit option name: {key_clean!r}")
+                resource_lines.append(f"set {key_clean} {_msf_safe(v)}")
+            resource_lines.append(action)
+        elif extra_commands:
+            resource_lines.extend(extra_commands.splitlines())
+        else:
+            # Default: run a basic TCP portscan via auxiliary
+            resource_lines = [
+                "use auxiliary/scanner/portscan/tcp",
+                f"set RHOSTS {host}",
+                "set PORTS 21,22,23,25,80,443,3306,5432,8080",
+                "run",
+            ]
+    except ValueError as exc:
+        return {"tool": "metasploit", "mock": False, "target": target, "error": str(exc)}
 
     resource_lines.append("exit -y")
     resource_script = "\n".join(resource_lines)
@@ -2912,12 +3029,19 @@ async def _real_metasploit(args: dict[str, Any]) -> dict[str, Any]:
 
 async def _real_msfvenom(args: dict[str, Any]) -> dict[str, Any]:
     """msfvenom — generate exploit payloads for penetration testing."""
-    payload = args.get("payload", "linux/x86/meterpreter/reverse_tcp")
-    lhost = args.get("lhost", "127.0.0.1")
-    lport = args.get("lport", "4444")
-    output_format = args.get("format", "elf")
-    output_file = args.get("output", f"/tmp/kali_ai_payload.{output_format}")
-    extra_opts = args.get("options", "")
+    import re as _re
+    import tempfile
+
+    payload = str(args.get("payload", "linux/x86/meterpreter/reverse_tcp"))
+    lhost = str(args.get("lhost", "127.0.0.1"))
+    lport = str(args.get("lport", "4444"))
+    output_format = _re.sub(r"[^a-zA-Z0-9_-]", "", str(args.get("format", "elf"))) or "elf"
+    default_out = os.path.join(tempfile.gettempdir(), f"kali_ai_payload.{output_format}")
+    output_file = str(args.get("output", default_out))
+    extra_opts = str(args.get("options", ""))
+
+    if any(ch in s for s in (payload, lhost, lport, output_file, extra_opts) for ch in ("\n", "\r", "\x00")):
+        return {"tool": "msfvenom", "mock": False, "error": "Unsafe control character in msfvenom arguments."}
 
     if not shutil.which("msfvenom"):
         return {
@@ -3475,6 +3599,41 @@ def _install_gate_key(tool: str) -> str:
     """One key per tool, whatever spelling the model used."""
     from backend.services import tool_manager as tm
     return tm.resolve_tool_name(tool) or (tool or "").strip().lower()
+
+
+async def _executor_discover_kali_tools(args: dict[str, Any]) -> dict[str, Any]:
+    """Search/list ALL installed tools on this machine (catalog + uncatalogued Kali binaries)."""
+    from backend.services import tool_manager as tm
+
+    query = str(args.get("query") or "").strip()
+    try:
+        limit = int(args.get("limit") or 50)
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(limit, 200))
+    data = tm.discover_all_installed_tools(query=query, limit=limit)
+    return {
+        "success": True,
+        "query": query,
+        "total_path_executables": data["total_path_executables"],
+        "total_catalog_installed": data["total_catalog_installed"],
+        "returned_count": data["returned_count"],
+        "tools": data["tools"],
+        "hint": (
+            "You can call tool_help(tool='<binary>') to check real flags for any installed tool, "
+            "then run it with execute_command (subject to authorization and risk approval)."
+        ),
+    }
+
+
+async def _executor_tool_help(args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only --help / -h lookup for any installed CLI tool on PATH."""
+    from backend.services import tool_manager as tm
+
+    tool = str(args.get("tool") or args.get("name") or "").strip()
+    if not tool:
+        return {"success": False, "error": "Missing 'tool' argument."}
+    return await tm.inspect_tool_help(tool)
 
 
 async def _executor_tool_inventory(args: dict[str, Any]) -> dict[str, Any]:

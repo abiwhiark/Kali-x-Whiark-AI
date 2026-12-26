@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import secrets
 import shutil
 import subprocess
 import time
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 # ── ZAP Config ───────────────────────────────────────────────────────
 ZAP_HOST = "127.0.0.1"
 ZAP_PORT = 8090           # We use 8090 to avoid clash with Burp on 8080
-ZAP_API_KEY = "kali-ai-zap"
+ZAP_API_KEY = os.environ.get("ZAP_API_KEY", "").strip() or secrets.token_urlsafe(24)
 ZAP_API_BASE = f"http://{ZAP_HOST}:{ZAP_PORT}/JSON"
 
 _zap_process: subprocess.Popen | None = None
@@ -167,7 +169,7 @@ def start_zap_daemon(headless: bool = True) -> bool:
         "-host", ZAP_HOST,
         "-port", str(ZAP_PORT),
         "-config", f"api.key={ZAP_API_KEY}",
-        "-config", "api.addrs.addr.name=.*",
+        "-config", "api.addrs.addr.name=^(127\\.0\\.0\\.1|localhost)$",
         "-config", "api.addrs.addr.regex=true",
     ]
 

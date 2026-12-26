@@ -73,74 +73,29 @@ def _finding(
 # ---------------------------------------------------------------------------
 
 def _close_transports(proc: Any) -> None:
-    """Release asyncio pipe transports after a kill.
+    """Delegate pipe cleanup to the shared process runner."""
+    from backend.services.process_runner import close_process_pipes
 
-    We never ``await proc.wait()`` here: on Windows the Proactor loop can refuse
-    to reap a killed child and the await hangs the whole scan.
-    """
-    for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None),
-                   getattr(proc, "stderr", None)):
-        transport = getattr(stream, "transport", None) or getattr(stream, "_transport", None)
-        if transport is not None:
-            try:
-                transport.close()
-            except Exception:
-                pass
-    parent = getattr(proc, "_transport", None)
-    if parent is not None:
-        try:
-            parent.close()
-        except Exception:
-            pass
+    close_process_pipes(proc)
 
 
 def _absolute_binary(command: list[str]) -> list[str]:
-    """Replace argv[0] with its resolved path.
+    """Delegate argv[0] resolution to the shared process runner."""
+    from backend.services.process_runner import resolve_binary
 
-    Windows' CreateProcess does not apply PATHEXT, so a tool installed as
-    ``nuclei.exe`` or a ``nikto.cmd`` wrapper is found by ``shutil.which`` but
-    still fails to launch from the bare name. Resolving first makes the same
-    call work on Linux, macOS and Windows.
-    """
-    executable = command[0]
-    if not executable or os.sep in executable or (os.altsep and os.altsep in executable):
-        return command
-    found = shutil.which(executable)
-    return [found, *command[1:]] if found else command
+    return resolve_binary(command)
 
 
 async def _default_exec(command: list[str], timeout: int) -> tuple[int, str, str]:
     """Run a scanner as a real subprocess and return (exit code, stdout, stderr)."""
-    command = _absolute_binary(command)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-        )
-    except FileNotFoundError:
-        return -1, "", f"binary not found: {command[0]}"
-    except Exception as exc:  # pragma: no cover - platform specific
-        return -1, "", f"{type(exc).__name__}: {exc}"
+    from backend.services.process_runner import run_argv
 
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        _close_transports(proc)
-        return -9, "", f"timed out after {timeout}s"
-    except Exception as exc:  # pragma: no cover - platform specific
-        return -1, "", f"{type(exc).__name__}: {exc}"
-
-    return (
-        proc.returncode if proc.returncode is not None else -1,
-        out.decode("utf-8", errors="replace"),
-        err.decode("utf-8", errors="replace"),
+    res = await run_argv(
+        command,
+        timeout=timeout,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
+    return res.exit_code, res.stdout, res.stderr
 
 
 # ---------------------------------------------------------------------------

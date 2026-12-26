@@ -28,7 +28,7 @@ def _get_db_path() -> str:
 
 
 async def init_db() -> None:
-    """Create the assessments table if it does not exist."""
+    """Create the assessments and target_assets tables if they do not exist."""
     path = _get_db_path()
     async with aiosqlite.connect(path) as db:
         await db.execute("""
@@ -43,6 +43,18 @@ async def init_db() -> None:
                 demo_mode INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS target_assets (
+                target TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                value TEXT NOT NULL,
+                source_tool TEXT DEFAULT '',
+                metadata_json TEXT DEFAULT '{}',
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                PRIMARY KEY (target, kind, value)
             )
         """)
         await db.commit()
@@ -175,3 +187,78 @@ async def delete_assessment(assessment_id: str) -> bool:
         cursor = await db.execute("DELETE FROM assessments WHERE id = ?", (assessment_id,))
         await db.commit()
         return (cursor.rowcount or 0) > 0
+
+
+# ── Persistent Target Asset Graph ────────────────────────────────────────────
+
+async def record_assets(
+    target: str,
+    assets: list[dict],
+) -> int:
+    """Upsert discovered assets (ports, tech, endpoints, WAF, CVEs) for *target*."""
+    from datetime import datetime, timezone
+
+    host = (target or "").strip().lower()
+    if not host or not assets:
+        return 0
+    await init_db()
+    now = datetime.now(timezone.utc).isoformat()
+    count = 0
+    async with aiosqlite.connect(_get_db_path()) as db:
+        for item in assets:
+            kind = str(item.get("kind") or "").strip().lower()
+            value = str(item.get("value") or "").strip()
+            if not kind or not value:
+                continue
+            source = str(item.get("source_tool") or "").strip()
+            meta = json.dumps(item.get("metadata") or {}, default=str)
+            await db.execute(
+                """INSERT INTO target_assets (target, kind, value, source_tool, metadata_json, first_seen, last_seen)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(target, kind, value) DO UPDATE SET
+                       last_seen = excluded.last_seen,
+                       source_tool = CASE WHEN excluded.source_tool != '' THEN excluded.source_tool ELSE target_assets.source_tool END,
+                       metadata_json = excluded.metadata_json""",
+                (host, kind, value, source, meta, now, now),
+            )
+            count += 1
+        await db.commit()
+    return count
+
+
+async def get_target_assets(target: str, kind: str = "") -> list[dict]:
+    """Return persisted assets for *target* (optionally filtered by *kind*)."""
+    host = (target or "").strip().lower()
+    await init_db()
+    async with aiosqlite.connect(_get_db_path()) as db:
+        db.row_factory = aiosqlite.Row
+        if kind:
+            sql = "SELECT * FROM target_assets WHERE target = ? AND kind = ? ORDER BY kind, value"
+            params: tuple = (host, kind.strip().lower())
+        else:
+            sql = "SELECT * FROM target_assets WHERE target = ? ORDER BY kind, value"
+            params = (host,)
+        async with db.execute(sql, params) as cursor:
+            rows = await cursor.fetchall()
+            out: list[dict] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["metadata"] = json.loads(d.pop("metadata_json") or "{}")
+                except Exception:
+                    d["metadata"] = {}
+                out.append(d)
+            return out
+
+
+async def list_known_targets(limit: int = 50) -> list[dict]:
+    """List targets stored in the asset graph with asset counts."""
+    await init_db()
+    async with aiosqlite.connect(_get_db_path()) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """SELECT target, COUNT(*) AS asset_count, MAX(last_seen) AS last_seen
+               FROM target_assets GROUP BY target ORDER BY last_seen DESC LIMIT ?""",
+            (limit,),
+        ) as cursor:
+            return [dict(r) for r in await cursor.fetchall()]

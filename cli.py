@@ -559,6 +559,9 @@ def print_help() -> None:
             ("kali tools",                 "List ALL 28 Kali tools the runner knows"),
             ("discover [query]",           "Search ALL installed Kali/system executables on PATH"),
             ("history",                    "List saved assessments in SQLite"),
+            ("resume <id>",                "Resume a saved/incomplete assessment from SQLite"),
+            ("assets [target]",            "View persistent asset graph (ports, APIs, tech, CVEs)"),
+            ("attack-file <targets.txt>",  "Assess multiple authorized targets from a scope file"),
             ("report <id> [--format ...]", "Export report: md | html | json | sarif [--out file]"),
             ("diff <id1> <id2>",           "Compare findings between two saved assessments"),
             ("target <host>",              "Authorize + set a persistent scan target"),
@@ -1177,13 +1180,15 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
 
     Supported: ``attack <target> [deep] [--login user:pass] [--login-path PATH]
     [--cookie "a=b; c=d"] [--header "Name: Value"] [--bearer TOKEN]
-    [--proxy http://127.0.0.1:8080] [--rate RPS] [--endpoint URL]
-    [--tools nmap,nuclei] [--no-tools]`` (``--endpoint`` and ``--header`` are repeatable).
+    [--proxy http://127.0.0.1:8080] [--rate RPS] [--spa] [--no-cve]
+    [--endpoint URL] [--tools nmap,nuclei] [--no-tools]``
+    (``--endpoint`` and ``--header`` are repeatable).
     """
     import shlex
 
     opts: dict = {
         "cookies": {}, "headers": {}, "proxy": "", "rate": 0.0,
+        "use_spa": False, "enrich_cves": True,
         "login": "", "login_path": "/login", "endpoints": [],
         "use_tools": True, "scanners": None,
     }
@@ -1202,6 +1207,10 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
             deep = True
         elif token == "--no-tools":
             opts["use_tools"] = False
+        elif token == "--spa":
+            opts["use_spa"] = True
+        elif token == "--no-cve":
+            opts["enrich_cves"] = False
         elif key == "--tools":
             value = inline if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
             if not separator:
@@ -1305,7 +1314,8 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
             cookies=jar or None, endpoints=opts["endpoints"],
             scanners=opts["scanners"], use_external_tools=opts["use_tools"],
             headers=opts["headers"] or None, proxy=opts["proxy"],
-            rate_limit=opts["rate"],
+            rate_limit=opts["rate"], use_spa=opts["use_spa"],
+            enrich_cves=opts["enrich_cves"], persist_assets=True,
         ).run()
     except KeyboardInterrupt:
         rprint("[bold yellow]  Attack interrupted by user.[/bold yellow]")
@@ -1537,6 +1547,108 @@ async def _export_assessment_report(raw_args: str) -> None:
         rprint("")
 
 
+async def _print_assets_cli(target: str = "") -> None:
+    """Display the persistent SQLite target asset graph."""
+    from backend.database.db import get_target_assets, list_known_targets
+
+    if not target:
+        known = await list_known_targets(limit=30)
+        if not known:
+            rprint("  [dim]Asset graph is empty. Run `attack <target>` to populate it.[/dim]\n")
+            return
+        if HAS_RICH:
+            console.rule("[bold cyan]KNOWN TARGETS (ASSET GRAPH)[/bold cyan]", style="cyan")
+            table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan", border_style="dim")
+            table.add_column("Target", style="cyan bold")
+            table.add_column("Assets", justify="right")
+            table.add_column("Last Seen (UTC)", style="dim")
+            for row in known:
+                table.add_row(row["target"], str(row["asset_count"]), str(row["last_seen"])[:19])
+            console.print(table)
+        else:
+            for row in known:
+                print(f"  {row['target']:<30}  assets={row['asset_count']}")
+        rprint("  [dim]Use: assets <target>  to inspect discovered ports, tech, APIs, and CVEs.[/dim]\n")
+        return
+
+    rows = await get_target_assets(target)
+    if not rows:
+        rprint(f"  [dim]No persisted assets for '{target}'.[/dim]\n")
+        return
+    if HAS_RICH:
+        console.rule(f"[bold cyan]ASSET GRAPH — {target}[/bold cyan]", style="cyan")
+        table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan", border_style="dim")
+        table.add_column("Kind", style="yellow", no_wrap=True)
+        table.add_column("Value", style="white")
+        table.add_column("Source", style="dim")
+        table.add_column("Last Seen", style="dim")
+        for r in rows[:100]:
+            table.add_row(r["kind"], r["value"][:80], r.get("source_tool", ""), str(r["last_seen"])[:16])
+        console.print(table)
+    else:
+        for r in rows[:100]:
+            print(f"  [{r['kind']}] {r['value']} ({r.get('source_tool', '')})")
+    rprint("")
+
+
+async def _resume_assessment_cli(orchestrator, assessment_id: str) -> None:
+    """Resume a saved/incomplete assessment from SQLite."""
+    from backend.database.db import find_assessment
+
+    prior = await find_assessment(assessment_id)
+    if prior is None:
+        rprint(f"  [red]Assessment not found (or ambiguous prefix):[/red] {assessment_id}\n")
+        return
+    scope = prior.plan.scope if prior.plan else ""
+    rprint(f"\n  [bold cyan]Resuming assessment:[/bold cyan] [yellow]{prior.id[:8]}[/yellow] — {prior.objective[:80]}")
+    async for event in orchestrator.run_assessment(
+        objective=prior.objective,
+        target=scope or None,
+        resume_assessment_id=prior.id,
+    ):
+        render_event(event.event_type, event.data)
+    rprint("")
+
+
+async def _run_attack_file_cli(raw_args: str, orchestrator) -> None:
+    """Assess multiple authorized targets listed in a file (one host/URL per line)."""
+    from backend.services.security.consent_gate import ConsentGate, get_consent_gate
+
+    parts = raw_args.split(None, 1)
+    if not parts:
+        rprint("  [yellow]Usage: attack-file <targets.txt> [deep] [--rate N] [--spa] [--no-tools][/yellow]\n")
+        return
+    file_path = Path(parts[0])
+    extra_flags = parts[1] if len(parts) > 1 else ""
+    if not file_path.is_file():
+        rprint(f"  [red]Scope file not found:[/red] {file_path}\n")
+        return
+    targets = [
+        line.strip() for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not targets:
+        rprint("  [yellow]No targets found in scope file.[/yellow]\n")
+        return
+    rprint(f"\n  [bold yellow]⚠  MULTI-TARGET SCOPE:[/bold yellow] {len(targets)} target(s) in [cyan]{file_path}[/cyan]")
+    for t in targets[:10]:
+        rprint(f"    - {t}")
+    if len(targets) > 10:
+        rprint(f"    ... and {len(targets) - 10} more")
+    try:
+        answer = input("  Confirm you have written authorization for ALL targets above? [yes/no]: ")
+    except (EOFError, KeyboardInterrupt):
+        answer = "no"
+    if not ConsentGate.parse_user_answer(answer):
+        rprint("  [yellow]Cancelled — scope not authorized.[/yellow]\n")
+        return
+    gate = get_consent_gate()
+    for t in targets:
+        gate.grant_consent(t, acknowledgement=f"attack-file:{file_path.name}")
+        orchestrator.authorize_target(t)
+        await _run_live_attack(f"{t} {extra_flags}".strip())
+
+
 async def _diff_assessments_cli(raw_args: str) -> None:
     """Compare findings between two saved assessments."""
     from backend.database.db import find_assessment
@@ -1674,6 +1786,18 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
 
         elif lower == "diff" or lower.startswith("diff "):
             await _diff_assessments_cli(user_input[4:].strip() if " " in user_input else "")
+            continue
+
+        elif lower == "assets" or lower.startswith("assets "):
+            await _print_assets_cli(user_input[6:].strip() if " " in user_input else "")
+            continue
+
+        elif lower.startswith("resume "):
+            await _resume_assessment_cli(orchestrator, user_input[7:].strip())
+            continue
+
+        elif lower.startswith("attack-file "):
+            await _run_attack_file_cli(user_input[12:].strip(), orchestrator)
             continue
 
         elif lower.startswith(("needs ", "tools for ")):

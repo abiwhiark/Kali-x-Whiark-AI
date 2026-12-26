@@ -140,6 +140,9 @@ class LiveAttackPipeline:
         headers: dict[str, str] | None = None,
         proxy: str = "",
         rate_limit: float = 0.0,
+        use_spa: bool = False,
+        enrich_cves: bool = True,
+        persist_assets: bool = False,
     ) -> None:
         self.target = (target or "").strip()
         parsed = urllib.parse.urlparse(
@@ -160,6 +163,9 @@ class LiveAttackPipeline:
         self.headers = dict(headers or {})
         self.proxy = (proxy or "").strip()
         self.rate_limit = float(rate_limit or 0.0)
+        self.use_spa = bool(use_spa)
+        self.enrich_cves = bool(enrich_cves)
+        self.persist_assets = bool(persist_assets)
         # Endpoints the crawler cannot see (SPA APIs, JSON routes) that the
         # operator wants tested anyway.
         self.endpoints = [e.strip() for e in (endpoints or []) if e and e.strip()]
@@ -691,6 +697,38 @@ class LiveAttackPipeline:
             f"WAF={','.join(waf) or 'none'}, {len(js_routes)} JS API route(s), "
             f"{len(specs)} OpenAPI spec(s), {len(graphql)} GraphQL introspection endpoint(s)",
         )
+
+        # Optional headless SPA crawl (Playwright) for client-side routes & XHR APIs
+        spa_info: dict[str, Any] = {"available": False, "links": [], "api_requests": [], "forms": []}
+        if self.use_spa:
+            from backend.services.spa_crawler import crawl_spa
+            await self._step("spa_crawl", "running", "Rendering SPA with headless Chromium (Playwright)")
+            spa_info = await crawl_spa(
+                target_url,
+                headers=self.headers or None,
+                cookies=self.cookies or None,
+                proxy=self.proxy,
+            )
+            if spa_info.get("available") and not spa_info.get("error"):
+                for api_url in spa_info.get("api_requests") or []:
+                    if api_url not in js_routes:
+                        js_routes.append(api_url)
+                await self._step(
+                    "spa_crawl", "done",
+                    f"{len(spa_info.get('links') or [])} SPA link(s), "
+                    f"{len(spa_info.get('api_requests') or [])} XHR/fetch API call(s)",
+                )
+            else:
+                await self._step(
+                    "spa_crawl", "skipped",
+                    spa_info.get("install_hint") or spa_info.get("error") or "Playwright unavailable",
+                )
+
+        # Custom declarative JSON posture templates (data/templates/*.json)
+        from backend.services.custom_checks import run_custom_templates
+        custom_findings = await run_custom_templates(root, timeout=self.timeout, cookies=self.cookies or None)
+        self.findings.extend(custom_findings)
+
         return {
             "waf": waf,
             "cors": cors,
@@ -698,7 +736,71 @@ class LiveAttackPipeline:
             "api_specs": specs,
             "graphql": graphql,
             "js_endpoints": js_routes,
+            "spa": spa_info,
+            "custom_template_hits": len(custom_findings),
         }
+
+    async def _enrich_cves(self, technologies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.enrich_cves or not technologies:
+            return []
+        from backend.services.cve_intel import enrich_technologies
+        matches = await enrich_technologies(technologies, max_techs=4, per_tech=3, timeout=4.0)
+        for item in matches:
+            kev_tag = " [CISA KEV]" if item.get("in_cisa_kev") else ""
+            self.findings.append(_finding(
+                title=f"{item['cve_id']}{kev_tag} — {item['product']} {item['version']}".strip(),
+                severity=item.get("severity") or "medium",
+                category="Known vulnerability (version match)",
+                endpoint=f"{self.host} ({item['product']} {item['version']})",
+                description=item.get("summary") or "Matched via NVD API v2 version keyword search.",
+                evidence=[
+                    f"CVSS: {item.get('cvss')}",
+                    f"In CISA KEV: {bool(item.get('in_cisa_kev'))}",
+                    item.get("url", ""),
+                ],
+                remediation="Verify whether your deployed build is patched/backported; upgrade if affected.",
+                confidence="potential",
+                source="cve_intel:nvd",
+            ))
+        if matches:
+            await self._step("cve_intel", "done", f"{len(matches)} NVD/KEV CVE match(es) enriched")
+        return matches
+
+    async def _persist_asset_graph(
+        self,
+        ports: list[dict[str, Any]],
+        fingerprint: dict[str, Any],
+        modern: dict[str, Any],
+        cves: list[dict[str, Any]],
+    ) -> None:
+        if not self.persist_assets:
+            return
+        try:
+            from backend.database.db import record_assets
+            items: list[dict[str, Any]] = []
+            for p in ports:
+                items.append({"kind": "port", "value": f"{p.get('port')}/tcp",
+                              "source_tool": "auto_attack:portscan", "metadata": p})
+            for t in fingerprint.get("technologies") or []:
+                items.append({"kind": "technology",
+                              "value": f"{t.get('name', '')} {t.get('version', '')}".strip(),
+                              "source_tool": "auto_attack:fingerprint", "metadata": t})
+            for w in modern.get("waf") or []:
+                items.append({"kind": "waf", "value": w, "source_tool": "auto_attack:waf"})
+            for ep in modern.get("js_endpoints") or []:
+                items.append({"kind": "endpoint", "value": ep, "source_tool": "auto_attack:js"})
+            for spec in modern.get("api_specs") or []:
+                items.append({"kind": "openapi", "value": spec["url"],
+                              "source_tool": "auto_attack:openapi", "metadata": spec})
+            for gql in modern.get("graphql") or []:
+                items.append({"kind": "graphql", "value": gql["url"],
+                              "source_tool": "auto_attack:graphql", "metadata": gql})
+            for cve in cves:
+                items.append({"kind": "cve", "value": cve["cve_id"],
+                              "source_tool": "cve_intel:nvd", "metadata": cve})
+            await record_assets(self.host, items)
+        except Exception:
+            pass
 
     async def _run_inner(self, started: float) -> dict[str, Any]:
         reach = await self._reachability()
@@ -765,7 +867,11 @@ class LiveAttackPipeline:
                 if str(tech.get("name", "")).lower() not in known:
                     fingerprint.setdefault("technologies", []).append(tech)
                     known.add(str(tech.get("name", "")).lower())
+            cves = await self._enrich_cves(fingerprint.get("technologies") or [])
+            await self._persist_asset_graph(ports, fingerprint, modern, cves)
         else:
+            cves = []
+            await self._persist_asset_graph(ports, fingerprint, modern, cves)
             await self._step("web", "skipped", "Target has no HTTP service, web stages skipped")
 
         severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "informational": 0}
@@ -790,6 +896,7 @@ class LiveAttackPipeline:
             "js_endpoints": modern.get("js_endpoints", []),
             "api_specs": modern.get("api_specs", []),
             "graphql_introspection": modern.get("graphql", []),
+            "cves": cves,
             "discovered_paths": len(content.get("discovered", [])),
             "exposed_files": [item["path"] for item in content.get("exposed", [])],
             "authenticated": bool(self.cookies),

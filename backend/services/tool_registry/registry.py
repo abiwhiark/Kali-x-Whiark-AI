@@ -30,6 +30,7 @@ from backend.models.schemas import (
 from backend.services.ctf import (
     ctf_flag_hunt_executor, ctf_web_hunt_executor, ctf_triage_executor,
 )
+from backend.services.cve_intel import cve_lookup_executor
 
 # Type alias for tool executor functions
 ToolExecutor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -2595,6 +2596,41 @@ def create_registry() -> ToolRegistry:
             timeout=20,
         ),
         _executor_tool_help,
+    )
+
+    registry.register(
+        ToolDefinition(
+            id="cve_lookup",
+            name="CVE & CISA KEV Intelligence Lookup",
+            description=(
+                "Queries NIST NVD API v2 and cross-references the CISA Known Exploited "
+                "Vulnerabilities (KEV) catalog for a fingerprinted software product and version "
+                "(e.g. product='nginx', version='1.18.0'). Read-only defensive enrichment."
+            ),
+            category=ToolCategory.UTILITY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "product": {
+                        "type": "string",
+                        "description": "Software or CMS name (e.g. 'nginx', 'apache', 'wordpress', 'openssh').",
+                    },
+                    "version": {
+                        "type": "string",
+                        "description": "Optional version string (e.g. '1.18.0', '6.4').",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum CVEs to return (default 5, max 15).",
+                    },
+                },
+                "required": ["product"],
+            },
+            status=ToolStatus.AVAILABLE,
+            risk_level=RiskLevel.LOW,
+            timeout=30,
+        ),
+        cve_lookup_executor,
     )
 
     return registry

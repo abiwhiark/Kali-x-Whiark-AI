@@ -445,7 +445,10 @@ class AgentOrchestrator:
         self._validator.authorize_target(target)
 
     async def run_assessment(
-        self, objective: str, target: str | None = None
+        self,
+        objective: str,
+        target: str | None = None,
+        resume_assessment_id: str | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """
         Run the autonomous agent loop using HexStrike-style IntelligentDecisionEngine.
@@ -505,12 +508,25 @@ class AgentOrchestrator:
             else self._decision_engine.build_attack_chain(profile, objective, installed_tools)
         )
 
-        assessment = Assessment(
-            objective=objective,
-            status=AssessmentStatus.PENDING,
-            demo_mode=self.is_demo_mode,
+        resumed_prior: Assessment | None = None
+        if resume_assessment_id:
+            from backend.database.db import find_assessment
+            resumed_prior = await find_assessment(resume_assessment_id)
+
+        assessment = (
+            resumed_prior
+            if resumed_prior is not None
+            else Assessment(
+                objective=objective,
+                status=AssessmentStatus.PENDING,
+                demo_mode=self.is_demo_mode,
+            )
         )
-        await save_assessment(assessment)
+        if resumed_prior is None:
+            await save_assessment(assessment)
+        else:
+            assessment.status = AssessmentStatus.RUNNING
+            await update_assessment(assessment)
 
         yield AgentEvent(
             event_type="assessment_start",
@@ -666,6 +682,24 @@ class AgentOrchestrator:
         max_iterations = self._settings.MAX_AGENT_ITERATIONS
         executed_tools: set[str] = set()
         executed_calls: set[tuple[str, str]] = set()
+        if resumed_prior is not None:
+            prior_tools: list[str] = []
+            for st in resumed_prior.steps:
+                if st.tool_call is not None:
+                    tid = st.tool_call.tool_id
+                    executed_tools.add(tid)
+                    executed_calls.add((tid, json.dumps(st.tool_call.arguments or {}, sort_keys=True, default=str)))
+                    prior_tools.append(tid)
+            if prior_tools or resumed_prior.findings:
+                conversation.append({
+                    "role": "user",
+                    "content": (
+                        f"RESUMING assessment `{resumed_prior.id[:8]}`.\n"
+                        f"Already executed tools: {', '.join(sorted(set(prior_tools))) or 'none'}.\n"
+                        f"Existing findings count: {len(resumed_prior.findings)}.\n"
+                        "Continue from where the previous run stopped without repeating completed calls."
+                    ),
+                })
         provider_label = self._provider_label(self._ai_client)
         all_tool_names = {t.id for t in self._registry.get_all_definitions()}
 
@@ -1189,7 +1223,7 @@ class AgentOrchestrator:
         chat_tool_ids = (
             "execute_command", "open_terminal", "open_browser", "open_tool_terminal",
             "osint_scan", "osint_framework", "discover_kali_tools", "tool_help",
-            "tool_inventory", "tool_gap_analysis",
+            "tool_inventory", "tool_gap_analysis", "cve_lookup",
             "ctf_flag_hunt", "ctf_web_hunt", "ctf_triage",
         )
         tools: list[ToolDefinition] = []
@@ -1338,7 +1372,7 @@ class AgentOrchestrator:
                 chat_validator = SecurityValidator(self._registry)
                 if fc_name in ("execute_command", "open_terminal", "open_browser", "osint_framework",
                                "discover_kali_tools", "tool_help", "tool_inventory", "tool_gap_analysis",
-                               "ctf_flag_hunt", "ctf_triage"):
+                               "cve_lookup", "ctf_flag_hunt", "ctf_triage"):
                     chat_validator.authorize_target(tool_req.target)
                 validation = chat_validator.validate(tool_req)
                 if not validation.is_valid:

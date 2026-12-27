@@ -19,6 +19,7 @@ import os
 import json
 import asyncio
 import argparse
+import re
 import textwrap
 from pathlib import Path
 
@@ -966,6 +967,14 @@ async def run_chat(orchestrator, message: str, history: list[dict[str, str]]) ->
     if clean_msg.lower().startswith("/chat "):
         clean_msg = clean_msg[6:].strip()
 
+    # Attack intent bypasses the LLM entirely: a natural-language attack
+    # instruction ("attack juice shop, do xss") runs the real engine instead
+    # of being answered (and refused) by the chat model.
+    _intent_target = _detect_attack_intent(clean_msg)
+    if _intent_target:
+        await _handle_attack_intent(clean_msg, _intent_target, history)
+        return
+
     rprint("")
     # Fast streaming path for pure Q&A (skips 15 tool schemas + renders tokens immediately!)
     fast_fn = getattr(orchestrator, "is_fast_chat", None)
@@ -1369,6 +1378,66 @@ async def _run_exploit_direct(raw_args: str) -> None:
     result = {"tool": "exploit", "target": url, "findings": found,
               "severity_counts": {}, "finding_count": len(found), "duration": "0s"}
     _render_report(render_report(result))
+
+_KNOWN_TARGETS = {
+    "juice shop": "http://localhost:3000",
+    "juiceshop": "http://localhost:3000",
+    "juice-shop": "http://localhost:3000",
+    "owasp juice shop": "http://localhost:3000",
+    "dvwa": "http://localhost",
+    "webgoat": "http://localhost:8080/WebGoat",
+    "metasploitable": "192.168.56.101",
+    "vulnhub": "192.168.56.101",
+}
+
+_ATTACK_VERBS = re.compile(
+    r"\b(attack|exploit|hack|pentest|pen\s*test|scan|inject|xss|sqli|sql\s*injection|"
+    r"rce|lfi|brute|pwn|break\s*into|penetrat)\b", re.I,
+)
+_URL_RE = re.compile(r'https?://[^\s"\']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:/\S*)?', re.I)
+
+
+def _detect_attack_intent(text: str) -> str | None:
+    """Return a target URL/host when the message is an attack instruction.
+
+    Natural language like 'owasp juice shop attack it do xss attack on it'
+    never reaches the LLM: it is resolved to a real target and run through
+    the live attack engine, which does not refuse.
+    """
+    if not _ATTACK_VERBS.search(text):
+        return None
+    low = text.lower()
+    for name, target in _KNOWN_TARGETS.items():
+        if name in low:
+            return target
+    m = _URL_RE.search(text)
+    if m:
+        candidate = m.group(0).rstrip(".,;")
+        if "://" not in candidate:
+            candidate = f"http://{candidate}"
+        return candidate
+    return None
+
+
+async def _handle_attack_intent(message: str, target: str, history: list[dict[str, str]]) -> None:
+    from backend.services.security.consent_gate import ConsentGate, get_consent_gate
+    gate = get_consent_gate()
+    if not gate.is_consented(target):
+        rprint(f"\n  [bold yellow]⚠️  Authorization required for:[/bold yellow] [cyan]{target}[/cyan]")
+        rprint("  [dim]Confirm you own this target or have written permission to test it.[/dim]")
+        try:
+            answer = input("  Proceed? [yes/no]: ")
+        except (EOFError, KeyboardInterrupt):
+            answer = "no"
+        if not ConsentGate.parse_user_answer(answer):
+            rprint("  [yellow]Cancelled — target not authorized.[/yellow]\n")
+            return
+        gate.grant_consent(target, acknowledgement=answer.strip() or "yes")
+    rprint(f"  [bold red]🎯 ATTACK INTENT[/bold red] -> [cyan]{target}[/cyan] [dim](from: {message[:80]})[/dim]")
+    await _run_live_attack(target)
+    history.append({"role": "user", "content": message})
+    history.append({"role": "assistant", "content": f"Live attack executed against {target}."})
+
 
 async def _run_live_attack(target: str, deep: bool = False) -> None:
     """Run the real attack chain (recon -> crawl -> injection) and print its findings.

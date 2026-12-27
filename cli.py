@@ -1453,7 +1453,9 @@ def _pick_ollama_model_interactive(cfg: dict) -> str:
 # ─── Command Line Editing (arrow keys + command history) ─────────
 # Windows' input() has no readline, so the arrow keys arrive as raw escape
 # codes and an earlier command cannot be recalled. prompt_toolkit supplies a
-# real line editor; it stays optional so the CLI still runs without it.
+# real line editor on Windows; on POSIX/Kali we explicitly import `readline`
+# (without importing it, Python's input() prints raw ^[[A/^[[C escape codes)
+# and load/save persistent command history.
 try:
     from prompt_toolkit import PromptSession
     from prompt_toolkit.history import InMemoryHistory
@@ -1462,17 +1464,68 @@ except ImportError:
     HAS_PROMPT_TOOLKIT = False
 
 
-_HAS_NATIVE_READLINE = os.name != "nt"  # POSIX input() already has cursor keys + history
+_HAS_NATIVE_READLINE = os.name != "nt"  # POSIX uses stdlib readline inside input()
 _EDITING_DISABLED = False
+_READLINE_MOD = None
+_HISTORY_FILE = CONFIG_DIR / ".cli_history"
+
+
+def _init_readline():
+    """Enable GNU readline / libedit on POSIX so arrow keys and history work in input()."""
+    global _READLINE_MOD
+    if _READLINE_MOD is not None:
+        return _READLINE_MOD
+    if not _HAS_NATIVE_READLINE:
+        return None
+    try:
+        import atexit
+        import readline as _rl
+
+        is_libedit = "libedit" in (_rl.__doc__ or "").lower()
+        if is_libedit:
+            _rl.parse_and_bind("bind ^I rl_complete")
+        else:
+            _rl.parse_and_bind("tab: complete")
+        _rl.set_history_length(500)
+        try:
+            CONFIG_DIR.mkdir(exist_ok=True)
+            if _HISTORY_FILE.exists():
+                _rl.read_history_file(str(_HISTORY_FILE))
+        except Exception:
+            pass
+
+        def _save_hist() -> None:
+            try:
+                CONFIG_DIR.mkdir(exist_ok=True)
+                _rl.write_history_file(str(_HISTORY_FILE))
+            except Exception:
+                pass
+
+        atexit.register(_save_hist)
+        _READLINE_MOD = _rl
+        return _READLINE_MOD
+    except Exception:
+        return None
+
+
+def _format_readline_prompt(target_hint: str = "") -> str:
+    """Build a single-line prompt with \\x01/\\x02-wrapped ANSI codes for readline width tracking."""
+    if HAS_RICH and sys.stdout.isatty():
+        if _READLINE_MOD is not None:
+            return (
+                f"\x01\033[1;31m\x02KaliAI{target_hint}\x01\033[0m\x02"
+                f"\x01\033[1;37m\x02 ❯ \x01\033[0m\x02"
+            )
+        return f"\033[1;31mKaliAI{target_hint}\033[0m\033[1;37m ❯ \033[0m"
+    return f"KaliAI{target_hint} ❯ "
 
 
 def _make_command_session():
-    """Build the REPL prompt session, or None when line editing is unavailable.
-
-    prompt_toolkit is only worth it on Windows, where input() has no readline. On
-    POSIX the built-in line editor already handles the arrow keys and history.
-    """
-    if not HAS_PROMPT_TOOLKIT or _HAS_NATIVE_READLINE or _EDITING_DISABLED:
+    """Build the REPL prompt session, or None when native readline / fallback input() is used."""
+    if _HAS_NATIVE_READLINE:
+        _init_readline()
+        return None
+    if not HAS_PROMPT_TOOLKIT or _EDITING_DISABLED:
         return None
     if not sys.stdin.isatty():
         return None
@@ -1828,13 +1881,10 @@ def _read_command(session, target_hint: str = "") -> str:
                 f"[yellow]  Line editing unavailable ({exc.__class__.__name__}: {exc}) — "
                 "falling back to plain input.[/yellow]"
             )
-    if HAS_RICH:
-        console.print(
-            f"\n[bold red]KaliAI{target_hint}[/bold red][bold white] ❯ [/bold white]",
-            end="",
-        )
-        return input()
-    return input(f"\nKaliAI{target_hint} ❯ ")
+    if _HAS_NATIVE_READLINE:
+        _init_readline()
+    print()
+    return input(_format_readline_prompt(target_hint))
 
 
 # ─── Interactive REPL ────────────────────────────────────────────

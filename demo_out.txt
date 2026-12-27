@@ -1,0 +1,33 @@
+  ██╗  ██╗ █████╗ ██╗     ██╗    ██╗  ██╗    ██╗    ██╗██╗  ██╗██╗ █████╗ 
+██████╗ ██╗  ██╗
+  ██║ ██╔╝██╔══██╗██║     ██║    ╚██╗██╔╝    ██║    ██║██║  
+██║██║██╔══██╗██╔══██╗██║ ██╔╝
+  █████╔╝ ███████║██║     ██║     ╚███╔╝     ██║ █╗ 
+██║███████║██║███████║██████╔╝█████╔╝ 
+  ██╔═██╗ ██╔══██║██║     ██║     ██╔██╗     
+██║███╗██║██╔══██║██║██╔══██║██╔══██╗██╔═██╗ 
+  ██║  ██╗██║  ██║███████╗██║    ██╔╝ ██╗    ╚███╔███╔╝██║  ██║██║██║  ██║██║  
+██║██║  ██╗
+  ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝    ╚═╝  ╚═╝     ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  
+╚═╝╚═╝  ╚═╝
+  ⚡ KALI x WHIARK AI ⚡  — Autonomous Cybersecurity Operator
+  Chatbot Engine: Kali AI | HexStrike AI Architecture
+  ✓  LIVE — AI Active (GEMINI: gemini-2.0-flash)
+  Chat naturally, run any Kali/OS command directly (e.g. ollama list, ls -la), 
+or run scans.
+  Type help for commands, provider / models / /ollama to switch AI models, quit
+to exit.
+───────────────────────────────────────────────────────────────────────────────
+
+
+KaliAI ❯ 
+  ⚠️  Authorization required for: http://127.0.0.1:8099
+  Confirm you own this target or have written permission to test it.
+  Proceed? [yes/no]:   Cancelled — target not authorized.
+
+
+KaliAI ❯ 
+  Goodbye! Stay ethical. 👋
+
+
+--- STDERR ---

@@ -1,0 +1,6 @@
+data = open('cli.py', 'rb').read()
+i = data.find(b'"use_tools": True')
+print('use_tools context:', repr(data[i-140:i+60]))
+j = data.find(b'if token in')
+print('token context:', repr(data[j:j+140]))
+print('CRLF count:', data.count(b'\r\n'), 'LF count:', data.count(b'\n'), 'TAB count:', data.count(b'\t'))

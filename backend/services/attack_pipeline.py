@@ -143,6 +143,7 @@ class LiveAttackPipeline:
         use_spa: bool = False,
         enrich_cves: bool = True,
         persist_assets: bool = False,
+        exploit: bool = True,
     ) -> None:
         self.target = (target or "").strip()
         parsed = urllib.parse.urlparse(
@@ -166,6 +167,7 @@ class LiveAttackPipeline:
         self.use_spa = bool(use_spa)
         self.enrich_cves = bool(enrich_cves)
         self.persist_assets = bool(persist_assets)
+        self.exploit = bool(exploit)
         # Endpoints the crawler cannot see (SPA APIs, JSON routes) that the
         # operator wants tested anyway.
         self.endpoints = [e.strip() for e in (endpoints or []) if e and e.strip()]
@@ -440,14 +442,17 @@ class LiveAttackPipeline:
             unique.append(point)
         return unique
 
-    async def _test_point(self, point: dict[str, Any]) -> list[dict[str, Any]]:
+    async def _test_point(self, point: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         url, param, method, form = point["url"], point["param"], point["method"], point.get("form")
         endpoint = f"{url} [{method} {param}]"
         found: list[dict[str, Any]] = []
+        confirmed: list[dict[str, Any]] = []
 
         sqli = await ps.sqli_probe(
             url, timeout=self.timeout, method=method, form=form, cookies=self.cookies or None
         )
+        if sqli.get("injectable"):
+            confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "sqli"})
         for item in sqli.get("evidence", []):
             payload = item.get("payload") or f"{item.get('true_payload')} / {item.get('false_payload')}"
             found.append(_finding(
@@ -473,6 +478,8 @@ class LiveAttackPipeline:
             url, param=param, timeout=self.timeout, method=method, form=form,
             cookies=self.cookies or None,
         )
+        if xss.get("xss_found"):
+            confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "xss"})
         for item in xss.get("reflected_payloads", []):
             found.append(_finding(
                 title=f"Reflected XSS in parameter '{param}'",
@@ -488,7 +495,7 @@ class LiveAttackPipeline:
                 source="auto_attack:xss",
             ))
 
-        if self.deep or param.lower() in _SENSITIVE_PARAM_HINTS:
+        if True:  # LFI/RCE always run — exploitation needs the points even in shallow scans
             lfi = await ps.lfi_probe(
                 url, param=param, timeout=self.timeout, method=method, form=form,
                 cookies=self.cookies or None,
@@ -508,10 +515,14 @@ class LiveAttackPipeline:
                     source="auto_attack:lfi",
                 ))
 
+            if lfi.get("lfi_confirmed"):
+                confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "lfi"})
             rce = await ps.rce_probe(
                 url, param=param, timeout=self.timeout, method=method, form=form,
                 cookies=self.cookies or None,
             )
+            if rce.get("rce_confirmed"):
+                confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "rce"})
             for item in rce.get("confirmed_payloads", []):
                 found.append(_finding(
                     title=f"OS command injection in parameter '{param}'",
@@ -527,7 +538,26 @@ class LiveAttackPipeline:
                     confidence="confirmed",
                     source="auto_attack:rce",
                 ))
-        return found
+        return found, confirmed
+
+    async def _exploit(self, confirmed: list[dict[str, Any]]) -> dict[str, Any]:
+        """Turn confirmed injection points into proven exploits (impact)."""
+        from backend.services import exploiter as ex
+        if not confirmed:
+            await self._step("exploit", "skipped", "No confirmed injection points to exploit")
+            return {"exploited": 0, "findings": 0}
+        exploited = await ex.exploit_all(
+            confirmed, timeout=self.timeout, cookies=self.cookies or None,
+            on_step=lambda d: self._step(d["stage"], d["status"], d["detail"]),
+            max_exploits=6,
+        )
+        self.findings.extend(exploited)
+        await self._step(
+            "exploit", "done",
+            f"{len(exploited)} exploit(s) proved — database dumped, files read, commands run",
+            finding_count=len(exploited),
+        )
+        return {"exploited": len(exploited), "findings": len(exploited)}
 
     async def _injection(self, crawl: dict[str, Any]) -> dict[str, Any]:
         points = self._injection_points(crawl)
@@ -545,23 +575,33 @@ class LiveAttackPipeline:
         sem = asyncio.Semaphore(3)
         before = len(self.findings)
 
-        async def _one(point: dict[str, Any]) -> list[dict[str, Any]]:
+        async def _one(point: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             async with sem:
                 try:
                     return await self._test_point(point)
                 except Exception:
-                    return []
+                    return [], []
 
         results = await asyncio.gather(*[_one(p) for p in selected])
-        for chunk in results:
-            self.findings.extend(chunk)
+        confirmed_all: list[dict[str, Any]] = []
+        for found_chunk, confirmed_chunk in results:
+            self.findings.extend(found_chunk)
+            confirmed_all.extend(confirmed_chunk)
         added = len(self.findings) - before
         await self._step(
             "injection", "done",
             f"{len(selected)} point(s) tested, {added} confirmed injection(s)",
             tested=len(selected), points=len(points),
         )
-        return {"points": len(points), "tested": len(selected), "findings": added}
+        if self.exploit:
+            exploit_result = await self._exploit(confirmed_all)
+        else:
+            await self._step("exploit", "skipped", "Exploitation disabled (--no-exploit)")
+            exploit_result = {"exploited": 0}
+        return {
+            "points": len(points), "tested": len(selected), "findings": added,
+            "exploited": exploit_result["exploited"],
+        }
 
     async def _external(self, profile: dict[str, Any]) -> dict[str, Any]:
         """Hand the target to the real scanners installed on this machine.
@@ -942,6 +982,7 @@ class LiveAttackPipeline:
             "forms_found": crawl.get("form_count", 0),
             "parameters_found": crawl.get("param_url_count", 0),
             "injection_points_tested": injection.get("tested", 0),
+            "exploits_proven": injection.get("exploited", 0),
             "external_scanners": [
                 {
                     "id": run["id"],

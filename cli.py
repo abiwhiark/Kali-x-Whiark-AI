@@ -1325,29 +1325,44 @@ def _parse_attack_line(line: str) -> tuple[str, bool, dict]:
 
 async def _run_exploit_direct(raw_args: str) -> None:
     """Exploit one known vulnerable URL directly: exploit <url> <kind> [--param P] [--login u:p]."""
+    import shlex
     from urllib.parse import parse_qs, urlparse
 
     from backend.services import exploiter as ex
     from backend.services.python_scanner import clear_scan_cache, login_form
 
-    parts = raw_args.split()
+    try:
+        parts = shlex.split(raw_args)
+    except ValueError:
+        parts = raw_args.split()
     if len(parts) < 2 or parts[1] not in ("sqli", "xss", "lfi", "rce"):
         rprint("[red]  Usage: exploit <url> <sqli|xss|lfi|rce> [--param name] "
-               "[--login user:pass] [--cookie \"a=b\"] [--listener http://ip:8000][/red]")
+               "[--method GET|POST] [--login user:pass] [--cookie \"a=b\"] "
+               "[--header \"K: V\"] [--listener http://ip:8000][/red]")
         return
     url, kind = parts[0], parts[1]
     param = ""
+    method = "GET"
     login = ""
     cookie = ""
     listener = ""
+    headers: dict[str, str] = {}
     i = 2
     while i < len(parts):
         if parts[i] == "--param" and i + 1 < len(parts):
             param = parts[i + 1]; i += 2
+        elif parts[i] == "--method" and i + 1 < len(parts):
+            method = parts[i + 1].upper(); i += 2
         elif parts[i] == "--login" and i + 1 < len(parts):
             login = parts[i + 1]; i += 2
         elif parts[i] == "--cookie" and i + 1 < len(parts):
             cookie = parts[i + 1]; i += 2
+        elif parts[i] == "--header" and i + 1 < len(parts):
+            if ":" in parts[i + 1]:
+                hk, _, hv = parts[i + 1].partition(":")
+                if hk.strip():
+                    headers[hk.strip()] = hv.strip()
+            i += 2
         elif parts[i] == "--listener" and i + 1 < len(parts):
             listener = parts[i + 1]; i += 2
         else:
@@ -1369,14 +1384,20 @@ async def _run_exploit_direct(raw_args: str) -> None:
             jar = attempt["cookies"]
     clear_scan_cache()
     rprint(f"  [bold red]EXPLOIT[/bold red] -> [cyan]{url}[/cyan] param [yellow]{param}[/yellow] kind [yellow]{kind}[/yellow]")
-    point = {"url": url, "param": param, "method": "GET", "form": None}
-    found = await ex.exploit_point(point, kind, cookies=jar or None, listener=listener)
+    form = {param: "test"} if method == "POST" else None
+    point = {"url": url, "param": param, "method": method, "form": form}
+    found = await ex.exploit_point(point, kind, cookies=jar or None, headers=headers or None, listener=listener)
     if not found:
         rprint("  [yellow]No proof of exploitation — the vulnerability may not be real.[/yellow]")
         return
     from backend.services.attack_pipeline import render_report
-    result = {"tool": "exploit", "target": url, "findings": found,
-              "severity_counts": {}, "finding_count": len(found), "duration": "0s"}
+    severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "informational": 0}
+    for f in found:
+        sev = str(f.get("severity") or "informational").lower()
+        severity_counts[sev] = severity_counts.get(sev, 0) + 1
+    result = {"tool": "exploit", "target": url, "findings": found, "reachable": True,
+              "severity_counts": severity_counts, "finding_count": len(found),
+              "exploits_proven": len(found), "duration": "0s"}
     _render_report(render_report(result))
 
 _KNOWN_TARGETS = {
@@ -1397,6 +1418,13 @@ _ATTACK_VERBS = re.compile(
 _URL_RE = re.compile(r'https?://[^\s"\']+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:/\S*)?', re.I)
 
 
+_QUESTION_PREFIXES = (
+    "what is", "what are", "what does", "how does", "how to", "how do", "how can",
+    "why does", "why is", "why do", "explain", "describe", "tell me about",
+    "difference between", "compare", "can you explain", "define",
+)
+
+
 def _detect_attack_intent(text: str) -> str | None:
     """Return a target URL/host when the message is an attack instruction.
 
@@ -1404,15 +1432,19 @@ def _detect_attack_intent(text: str) -> str | None:
     never reaches the LLM: it is resolved to a real target and run through
     the live attack engine, which does not refuse.
     """
+    low = (text or "").strip().lower()
+    if not low or any(low.startswith(q) for q in _QUESTION_PREFIXES):
+        return None
     if not _ATTACK_VERBS.search(text):
         return None
-    low = text.lower()
     for name, target in _KNOWN_TARGETS.items():
         if name in low:
             return target
     m = _URL_RE.search(text)
     if m:
         candidate = m.group(0).rstrip(".,;")
+        if candidate.lower().endswith(_FILE_EXTENSIONS):
+            return None
         if "://" not in candidate:
             candidate = f"http://{candidate}"
         return candidate
@@ -1433,8 +1465,9 @@ async def _handle_attack_intent(message: str, target: str, history: list[dict[st
             rprint("  [yellow]Cancelled — target not authorized.[/yellow]\n")
             return
         gate.grant_consent(target, acknowledgement=answer.strip() or "yes")
+    is_deep = bool(re.search(r"\bdeep\b", message or "", re.I))
     rprint(f"  [bold red]🎯 ATTACK INTENT[/bold red] -> [cyan]{target}[/cyan] [dim](from: {message[:80]})[/dim]")
-    await _run_live_attack(target)
+    await _run_live_attack(f"{target} deep" if is_deep else target)
     history.append({"role": "user", "content": message})
     history.append({"role": "assistant", "content": f"Live attack executed against {target}."})
 

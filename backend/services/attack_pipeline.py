@@ -392,10 +392,16 @@ class LiveAttackPipeline:
             root, max_pages=self.max_pages, depth=2, timeout=self.timeout,
             cookies=self.cookies or None,
         )
+        api_points = await ps.discover_api_surface(
+            root, timeout=self.timeout, cookies=self.cookies or None,
+            extra_routes=self.endpoints or None,
+        )
+        crawl["api_points"] = api_points
         await self._step(
             "crawl", "done",
             f"{crawl['page_count']} page(s), {crawl['form_count']} form(s), "
-            f"{crawl['param_url_count']} parameterised URL(s)",
+            f"{crawl['param_url_count']} parameterised URL(s), "
+            f"{len(api_points)} JSON API point(s)",
         )
         return crawl
 
@@ -406,8 +412,17 @@ class LiveAttackPipeline:
         # to an API behind a single-page frontend, so they must be tested.
         for raw in self.endpoints:
             url = raw if raw.startswith(("http://", "https://")) else f"http://{raw}"
-            for param in ps._params_of(url):
-                points.append({"url": url, "param": param, "method": "GET", "form": None})
+            params = ps._params_of(url)
+            if params:
+                for param in params:
+                    points.append({"url": url, "param": param, "method": "GET", "form": None})
+            else:
+                tpl = ps._api_json_template(urllib.parse.urlparse(url).path)
+                for param in tpl:
+                    points.append({"url": url, "param": param, "method": "POST", "form": None, "json": dict(tpl)})
+
+        for point in crawl.get("api_points", []):
+            points.append(dict(point))
 
         for url in crawl.get("query_urls", []):
             for param in ps._params_of(url):
@@ -444,15 +459,18 @@ class LiveAttackPipeline:
 
     async def _test_point(self, point: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         url, param, method, form = point["url"], point["param"], point["method"], point.get("form")
+        json_body = point.get("json")
+        req_headers = self.headers or None
         endpoint = f"{url} [{method} {param}]"
         found: list[dict[str, Any]] = []
         confirmed: list[dict[str, Any]] = []
 
         sqli = await ps.sqli_probe(
-            url, timeout=self.timeout, method=method, form=form, cookies=self.cookies or None
+            url, timeout=self.timeout, method=method, form=form, cookies=self.cookies or None,
+            json_body=json_body, headers=req_headers,
         )
         if sqli.get("injectable"):
-            confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "sqli"})
+            confirmed.append({"url": url, "param": param, "method": method, "form": form, "json": json_body, "kind": "sqli"})
         for item in sqli.get("evidence", []):
             payload = item.get("payload") or f"{item.get('true_payload')} / {item.get('false_payload')}"
             found.append(_finding(
@@ -476,10 +494,10 @@ class LiveAttackPipeline:
 
         xss = await ps.xss_probe(
             url, param=param, timeout=self.timeout, method=method, form=form,
-            cookies=self.cookies or None,
+            cookies=self.cookies or None, json_body=json_body, headers=req_headers,
         )
         if xss.get("xss_found"):
-            confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "xss"})
+            confirmed.append({"url": url, "param": param, "method": method, "form": form, "json": json_body, "kind": "xss"})
         for item in xss.get("reflected_payloads", []):
             found.append(_finding(
                 title=f"Reflected XSS in parameter '{param}'",
@@ -498,7 +516,7 @@ class LiveAttackPipeline:
         if True:  # LFI/RCE always run — exploitation needs the points even in shallow scans
             lfi = await ps.lfi_probe(
                 url, param=param, timeout=self.timeout, method=method, form=form,
-                cookies=self.cookies or None,
+                cookies=self.cookies or None, json_body=json_body, headers=req_headers,
             )
             for item in lfi.get("confirmed_payloads", []):
                 found.append(_finding(
@@ -516,13 +534,13 @@ class LiveAttackPipeline:
                 ))
 
             if lfi.get("lfi_confirmed"):
-                confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "lfi"})
+                confirmed.append({"url": url, "param": param, "method": method, "form": form, "json": json_body, "kind": "lfi"})
             rce = await ps.rce_probe(
                 url, param=param, timeout=self.timeout, method=method, form=form,
-                cookies=self.cookies or None,
+                cookies=self.cookies or None, json_body=json_body, headers=req_headers,
             )
             if rce.get("rce_confirmed"):
-                confirmed.append({"url": url, "param": param, "method": method, "form": form, "kind": "rce"})
+                confirmed.append({"url": url, "param": param, "method": method, "form": form, "json": json_body, "kind": "rce"})
             for item in rce.get("confirmed_payloads", []):
                 found.append(_finding(
                     title=f"OS command injection in parameter '{param}'",
@@ -1044,7 +1062,8 @@ def render_report(result: dict[str, Any]) -> str:
         lines.append(f"- **JS/API routes discovered:** {len(js_eps)}")
     lines.append(f"- **Pages crawled:** {result.get('pages_crawled', 0)}  "
                  f"**Forms:** {result.get('forms_found', 0)}  "
-                 f"**Injection points tested:** {result.get('injection_points_tested', 0)}")
+                 f"**Injection points tested:** {result.get('injection_points_tested', 0)}  "
+                 f"**Exploits proven:** {result.get('exploits_proven', 0)}")
     scanners = result.get("external_scanners") or []
     ran = [run for run in scanners if run.get("status") != "missing"]
     missing = [run["id"] for run in scanners if run.get("status") == "missing"]

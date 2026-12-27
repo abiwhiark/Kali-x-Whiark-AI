@@ -421,11 +421,13 @@ async def http_request(
     body_limit: int = MAX_BODY,
     data: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Perform one HTTP request (blocking work in a worker thread).
 
     ``data`` submits the request as an application/x-www-form-urlencoded POST,
     which is how login and search forms are tested during an attack run.
+    ``json_body`` submits a JSON body (API endpoints behind single-page apps).
     ``cookies`` carries a session, so an authenticated attack stays logged in.
     """
     body: bytes | None = None
@@ -434,7 +436,12 @@ async def http_request(
         extra["Cookie"] = "; ".join(
             f"{k}={v}" for k, v in cookies.items() if k and v is not None
         )
-    if data is not None:
+    if json_body is not None:
+        body = json.dumps(json_body).encode("utf-8")
+        extra["Content-Type"] = "application/json"
+        if method.upper() == "GET":
+            method = "POST"
+    elif data is not None:
         body = urllib.parse.urlencode(data).encode()
         extra["Content-Type"] = "application/x-www-form-urlencoded"
         method = "POST"
@@ -1250,14 +1257,25 @@ async def _inject_request(
     form: dict[str, str] | None = None,
     timeout: float = 8.0,
     cookies: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Send one payload through the parameter, as a GET query or a form POST."""
+    """Send one payload through the parameter, as a GET query, form POST, or JSON API POST."""
+    if json_body is not None:
+        payload = dict(json_body)
+        payload[param] = value
+        return await http_request(
+            url, method=method if method.upper() != "GET" else "POST",
+            headers=headers, timeout=timeout, cookies=cookies, json_body=payload,
+        )
     if method.upper() == "POST":
         fields = dict(form or {})
         fields[param] = value
-        return await http_request(url, data=fields, timeout=timeout, cookies=cookies)
+        return await http_request(
+            url, headers=headers, data=fields, timeout=timeout, cookies=cookies
+        )
     return await http_request(
-        _with_param(url, param, value), timeout=timeout, cookies=cookies
+        _with_param(url, param, value), headers=headers, timeout=timeout, cookies=cookies
     )
 
 
@@ -1267,21 +1285,32 @@ async def sqli_probe(
     method: str = "GET",
     form: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Error-based and boolean-based SQL injection detection on a URL or form."""
+    """Error-based and boolean-based SQL injection detection on a URL, form, or JSON body."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
     is_post = method.upper() == "POST"
-    params = list(form or {}) if is_post else _params_of(url)
+    if json_body is not None:
+        params = list(json_body)
+    elif is_post:
+        params = list(form or {})
+    else:
+        params = _params_of(url)
     if not params:
         return {"injectable": False, "url": url, "confirmed_params": [], "evidence": [],
                 "total_params_tested": 0, "error": "No query parameters to test"}
 
-    baseline = (
-        await http_request(url, data=form or {}, timeout=timeout, cookies=cookies)
-        if is_post
-        else await http_request(url, timeout=timeout, cookies=cookies)
-    )
+    if json_body is not None:
+        baseline = await http_request(
+            url, method=method if is_post else "POST",
+            headers=headers, timeout=timeout, cookies=cookies, json_body=json_body,
+        )
+    elif is_post:
+        baseline = await http_request(url, headers=headers, data=form or {}, timeout=timeout, cookies=cookies)
+    else:
+        baseline = await http_request(url, headers=headers, timeout=timeout, cookies=cookies)
     base_len = baseline["body_len"]
 
     error_payloads = ["'", '"', "')", "';", "1'", "1\"", "' OR '1'='1"]
@@ -1297,8 +1326,8 @@ async def sqli_probe(
 
     for param in params:
         for payload in error_payloads:
-            probe_url = url if is_post else _with_param(url, param, payload)
-            res = await _inject_request(url, param, payload, method, form, timeout, cookies)
+            probe_url = url if (is_post or json_body is not None) else _with_param(url, param, payload)
+            res = await _inject_request(url, param, payload, method, form, timeout, cookies, json_body, headers)
             low = res["body"].lower()
             hit = next((sig for sig in _ERROR_SIGNATURES if sig in low), None)
             if hit:
@@ -1313,8 +1342,8 @@ async def sqli_probe(
             continue
 
         for true_payload, false_payload in boolean_pairs:
-            t_res = await _inject_request(url, param, true_payload, method, form, timeout, cookies)
-            f_res = await _inject_request(url, param, false_payload, method, form, timeout, cookies)
+            t_res = await _inject_request(url, param, true_payload, method, form, timeout, cookies, json_body, headers)
+            f_res = await _inject_request(url, param, false_payload, method, form, timeout, cookies, json_body, headers)
             if t_res["status"] == 0 or f_res["status"] == 0:
                 continue
             delta = abs(t_res["body_len"] - f_res["body_len"])
@@ -1325,7 +1354,7 @@ async def sqli_probe(
                     "param": param, "type": "boolean-blind", "method": method.upper(),
                     "true_payload": true_payload, "false_payload": false_payload,
                     "true_len": t_res["body_len"], "false_len": f_res["body_len"],
-                    "url": url if is_post else _with_param(url, param, true_payload),
+                    "url": url if (is_post or json_body is not None) else _with_param(url, param, true_payload),
                 })
                 break
 
@@ -1355,12 +1384,16 @@ async def xss_probe(
     method: str = "GET",
     form: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Reflected XSS detection: inject payloads and look for unencoded reflection."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
     is_post = method.upper() == "POST"
-    if is_post:
+    if json_body is not None:
+        params = [param] if param else list(json_body)
+    elif is_post:
         params = [param] if param else list(form or {})
     else:
         params = [param] if param else _params_of(url)
@@ -1370,8 +1403,8 @@ async def xss_probe(
     reflected: list[dict[str, Any]] = []
     for name in params:
         for payload in XSS_PAYLOADS:
-            probe_url = url if is_post else _with_param(url, name, payload)
-            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
+            probe_url = url if (is_post or json_body is not None) else _with_param(url, name, payload)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies, json_body, headers)
             content_type = next(
                 (v for k, v in res["headers"].items() if k.lower() == "content-type"), ""
             ).lower()
@@ -1425,12 +1458,16 @@ async def lfi_probe(
     method: str = "GET",
     form: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Local File Inclusion detection using traversal and wrapper payloads."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
     is_post = method.upper() == "POST"
-    if is_post:
+    if json_body is not None:
+        params = [param] if param else list(json_body)
+    elif is_post:
         params = [param] if param else list(form or {})
     else:
         params = [param] if param else _params_of(url)
@@ -1440,8 +1477,8 @@ async def lfi_probe(
     confirmed: list[dict[str, Any]] = []
     for name in params:
         for payload in LFI_PAYLOADS:
-            probe_url = url if is_post else _with_param(url, name, payload)
-            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
+            probe_url = url if (is_post or json_body is not None) else _with_param(url, name, payload)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies, json_body, headers)
             body = res["body"]
             sig = next((s for s in _LFI_SIGNATURES if s in body), None)
             if sig:
@@ -1478,12 +1515,16 @@ async def rce_probe(
     method: str = "GET",
     form: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Command injection detection: inject shell metacharacters and look for command output."""
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
     is_post = method.upper() == "POST"
-    if is_post:
+    if json_body is not None:
+        params = [param] if param else list(json_body)
+    elif is_post:
         params = [param] if param else list(form or {})
     else:
         params = [param] if param else _params_of(url)
@@ -1500,8 +1541,8 @@ async def rce_probe(
 
     for name in params:
         for payload in RCE_PAYLOADS:
-            probe_url = url if is_post else _with_param(url, name, payload)
-            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
+            probe_url = url if (is_post or json_body is not None) else _with_param(url, name, payload)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies, json_body, headers)
             body = res["body"]
             matched = next((rx.pattern for rx in _RCE_SIGNATURES if rx.search(body)), None)
             if matched and payload not in body:
@@ -1515,12 +1556,12 @@ async def rce_probe(
             break
 
         for payload in marker_payloads:
-            res = await _inject_request(url, name, payload, method, form, timeout, cookies)
+            res = await _inject_request(url, name, payload, method, form, timeout, cookies, json_body, headers)
             body = res["body"]
             if marker in body and payload not in body:
                 confirmed.append({
                     "parameter": name, "payload": payload,
-                    "url": url if is_post else _with_param(url, name, payload),
+                    "url": url if (is_post or json_body is not None) else _with_param(url, name, payload),
                     "method": method.upper(),
                     "signature": "unique echo marker executed by the target shell",
                     "output_snippet": body[:300],
@@ -1781,6 +1822,125 @@ async def crawl_site(
         "form_count": len(forms),
         "param_url_count": len(unique_queries),
     }
+
+
+_DEFAULT_API_PATHS: tuple[str, ...] = (
+    "/rest/products/search", "/rest/login", "/rest/user/login",
+    "/api/login", "/api/products", "/rest/user", "/api/users",
+    "/api/search", "/rest/basket", "/rest/orders", "/api/orders",
+)
+
+
+def _api_json_template(path: str) -> dict[str, Any]:
+    """Build a representative JSON body template for a discovered API endpoint."""
+    low = path.lower()
+    if "login" in low or "auth" in low:
+        return {"email": "test@test.test", "password": "test"}
+    if "search" in low or "track" in low or "feedback" in low:
+        return {"q": "test", "query": "test", "search": "test"}
+    return {"id": "1", "q": "test"}
+
+
+def _is_spa_fallback(res: dict[str, Any], baseline_len: int, baseline_head: str, baseline_html: bool) -> bool:
+    """Return True if *res* looks like an SPA HTML fallback or soft-404 instead of a real API route."""
+    status = int(res.get("status") or 0)
+    if status in (0, 404):
+        return True
+    body = res.get("body") or ""
+    if _looks_like_error_page(body, status):
+        return True
+    ctype = next((v for k, v in (res.get("headers") or {}).items() if k.lower() == "content-type"), "").lower()
+    is_json_resp = "json" in ctype or body.lstrip().startswith(("{", "["))
+    if status == 200 and not is_json_resp:
+        if baseline_len >= 0 and abs(int(res.get("body_len") or 0) - baseline_len) <= _SOFT_404_LEN_TOLERANCE:
+            return True
+        if baseline_len >= 0 and baseline_head:
+            res_head = re.sub(r"\s+", " ", body[:1000]).strip().lower()
+            if res_head == baseline_head:
+                return True
+        if baseline_html and "text/html" in ctype:
+            return True
+    return False
+
+
+async def discover_api_surface(
+    root: str,
+    timeout: float = 8.0,
+    cookies: dict[str, str] | None = None,
+    extra_routes: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover JSON API endpoints behind a single-page app while filtering SPA HTML fallbacks."""
+    root = base_url(root)
+    try:
+        shell = await _sweep_get(root, timeout, cookies)
+    except Exception:
+        return []
+    shell_body = shell.get("body") or ""
+
+    js_routes = await extract_js_endpoints(root, shell_body, timeout=timeout, cookies=cookies)
+    specs = await check_api_specs(root, timeout=timeout, cookies=cookies)
+
+    candidate_urls: list[str] = []
+    seen_urls: set[str] = set()
+
+    def _add_candidate(raw_path_or_url: str) -> None:
+        clean = (raw_path_or_url or "").split("?")[0].rstrip("/")
+        if not clean:
+            return
+        full = clean if clean.startswith(("http://", "https://")) else urllib.parse.urljoin(root + "/", clean.lstrip("/"))
+        parsed = urllib.parse.urlparse(full)
+        if parsed.path in ("", "/", "/api", "/rest"):
+            return
+        if full not in seen_urls:
+            seen_urls.add(full)
+            candidate_urls.append(full)
+
+    for r in js_routes:
+        _add_candidate(r)
+    for spec in specs:
+        for p in spec.get("sample_paths") or []:
+            _add_candidate(p)
+    for r in (extra_routes or []):
+        _add_candidate(r)
+    for p in _DEFAULT_API_PATHS:
+        _add_candidate(p)
+
+    # Measure a soft-404 / SPA-shell fallback baseline before probing candidates.
+    baseline = await http_request(f"{root}/kaliai-api-{random.randint(100000, 999999)}", timeout=timeout, cookies=cookies)
+    baseline_len = int(baseline.get("body_len") or 0) if baseline.get("status") in (200, 403) else -1
+    baseline_head = re.sub(r"\s+", " ", (baseline.get("body") or "")[:1000]).strip().lower()
+    baseline_ctype = next((v for k, v in (baseline.get("headers") or {}).items() if k.lower() == "content-type"), "").lower()
+    baseline_html = "text/html" in baseline_ctype or "<html" in baseline_head
+
+    points: list[dict[str, Any]] = []
+    seen_points: set[tuple[str, str]] = set()
+    sem = asyncio.Semaphore(8)
+
+    async def _probe_one(api_url: str) -> dict[str, Any] | None:
+        async with sem:
+            try:
+                res = await _sweep_get(api_url, timeout, cookies)
+            except Exception:
+                return None
+        if _is_spa_fallback(res, baseline_len, baseline_head, baseline_html):
+            return None
+        return {"url": api_url, "path": urllib.parse.urlparse(api_url).path}
+
+    probed = await asyncio.gather(*[_probe_one(u) for u in candidate_urls[:40]])
+    for item in probed:
+        if not item:
+            continue
+        template = _api_json_template(item["path"])
+        for field in template:
+            key = (item["url"], field)
+            if key in seen_points:
+                continue
+            seen_points.add(key)
+            points.append({
+                "url": item["url"], "param": field, "method": "POST",
+                "form": None, "json": dict(template),
+            })
+    return points
 
 
 # ── Authenticated scanning ─────────────────────────────────────────────────

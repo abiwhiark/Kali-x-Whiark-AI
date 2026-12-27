@@ -991,10 +991,13 @@ async def _discover_content_uncached(
     words = words or CONTENT_WORDS
     sem = asyncio.Semaphore(concurrency)
 
+    # Use the same MAX_BODY limit as _sweep_get — capping baseline at 4096 broke
+    # soft-404 comparison on every SPA / custom-404 page larger than 4 KB.
     baseline = await http_request(
-        f"{root}/kaliai-{random.randint(100000, 999999)}", timeout=timeout, body_limit=4096
+        f"{root}/kaliai-{random.randint(100000, 999999)}", timeout=timeout
     )
     baseline_len = baseline["body_len"] if baseline["status"] in (200, 403) else -1
+    baseline_head = re.sub(r"\s+", " ", (baseline.get("body") or "")[:1000]).strip().lower()
 
     async def _one(word: str) -> dict[str, Any] | None:
         path = "/" + word.lstrip("/")
@@ -1008,6 +1011,10 @@ async def _discover_content_uncached(
                 return None
             if baseline_len >= 0 and abs(res["body_len"] - baseline_len) <= _SOFT_404_LEN_TOLERANCE:
                 return None
+            if baseline_len >= 0 and baseline_head:
+                res_head = re.sub(r"\s+", " ", (res.get("body") or "")[:1000]).strip().lower()
+                if res_head == baseline_head:
+                    return None
         return {
             "path": path,
             "status": status,

@@ -789,9 +789,21 @@ def is_scan_request(text: str, has_target: bool = False) -> bool:
     ):
         return False
 
-    # Generic scan/audit/recon verbs only trigger assessment mode when targeting a real host/URL
-    generic_sec_verbs = ("scan", "audit", "recon", "enumerate", "security test", "vuln check")
-    has_generic_sec = any(re.search(rf"\b{re.escape(v)}\b", t) for v in generic_sec_verbs)
+    # Generic scan/audit/recon verbs and natural-language security discovery phrases
+    # trigger assessment mode whenever targeting a real host/URL.
+    generic_sec_verbs = (
+        "scan", "audit", "recon", "enumerate", "security test", "vuln check",
+        "pentest", "penetration test", "fuzz", "dirbust", "directory brute",
+        "hidden path", "hidden paths", "hidden dir", "hidden file", "hidden endpoint",
+        "hidden page", "sensitive file", "exposed file", "discover path",
+        "vulnerabilit", "security issue", "security flaw", "security bug",
+        "find bug", "find flaw", "misconfig", "open port", "subdomains",
+        "check security", "check for vuln", "test for vuln",
+    )
+    has_generic_sec = any(
+        (re.search(rf"\b{re.escape(v)}\b", t) if " " not in v and len(v) <= 6 else v in t)
+        for v in generic_sec_verbs
+    )
     if has_generic_sec and (has_target_in_text or has_target):
         return True
 

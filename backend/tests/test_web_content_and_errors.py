@@ -80,6 +80,32 @@ def test_is_scan_request_routes_site_purpose_to_chat():
     assert cli.is_scan_request(msg) is False
     assert cli.is_scan_request("run nmap scan on annacaterers.in") is True
     assert cli.is_scan_request("scan annacaterers.in for vulnerabilities") is True
+    assert cli.is_scan_request("well now find for any hidden paths and vulnerabilities in annacaterers.in") is True
+    assert cli.is_scan_request("check for exposed files on example.com") is True
+
+
+@pytest.mark.asyncio
+async def test_discover_content_filters_large_spa_soft_404(monkeypatch):
+    from backend.services import python_scanner as ps
+
+    spa_html = "<html><head><title>App</title></head><body>" + ("x" * 12000) + "</body></html>"
+
+    async def fake_http(url, method="GET", headers=None, timeout=8.0, max_redirects=5, body_limit=200_000, data=None, cookies=None):
+        body = spa_html[:body_limit]
+        return {
+            "url": url,
+            "status": 200,
+            "headers": {"Content-Type": "text/html"},
+            "body": body,
+            "body_len": len(body),
+            "elapsed": 0.01,
+            "error": "",
+        }
+
+    ps.clear_scan_cache()
+    monkeypatch.setattr(ps, "http_request", fake_http)
+    found = await ps.discover_content("https://spa.example", words=["admin", "login", ".env", "phpinfo.php"])
+    assert found == []
 
 
 def test_registry_and_fast_chat_expose_fetch_webpage():
@@ -112,4 +138,174 @@ async def test_orchestrator_marks_provider_error_as_failed(tmp_path, monkeypatch
         assert end.data["status"] == "failed"
     finally:
         db.set_db_path(None)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_runs_deterministic_pipeline_on_llm_refusal(tmp_path, monkeypatch):
+    from backend.models.schemas import ToolCallResult
+
+    monkeypatch.setenv("ACTIVE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    monkeypatch.setenv("ALLOWED_TARGETS", "127.0.0.1,localhost,example.edu")
+    get_settings.cache_clear()
+    db.set_db_path(str(tmp_path / "refusal.db"))
+    await db.init_db()
+    try:
+        class _RefusingClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, messages, tools, system_prompt="", temperature=0.2):
+                self.calls += 1
+                return AIResponse(
+                    text=(
+                        "I cannot fulfill this request. I am prohibited from performing "
+                        "vulnerability scans, security assessments, or any form of automated "
+                        "testing against specific, real-world targets."
+                    ),
+                    provider="gemini",
+                )
+
+        executed: list[str] = []
+
+        async def fake_execute(request, timeout=120):
+            executed.append(request.tool_id)
+            if request.tool_id == "fetch_webpage":
+                return ToolCallResult(
+                    tool_id="fetch_webpage",
+                    success=True,
+                    output={
+                        "tool": "fetch_webpage",
+                        "success": True,
+                        "url": "https://example.edu/",
+                        "status_code": 200,
+                        "title": "Example University",
+                        "meta_description": "Official portal for admissions and academics.",
+                        "headings": ["Admissions", "Departments"],
+                        "key_links": [{"text": "Student Portal", "href": "https://example.edu/portal"}],
+                        "emails": ["info@example.edu"],
+                        "phones": [],
+                        "text_excerpt": "Welcome to Example University offering UG and PG programs.",
+                    },
+                    execution_time=0.01,
+                )
+            if request.tool_id == "nmap_scan":
+                return ToolCallResult(
+                    tool_id="nmap_scan",
+                    success=True,
+                    output={"tool": "nmap", "target": "example.edu", "ports": [{"port": 443, "state": "open", "service": "https"}]},
+                    execution_time=0.01,
+                )
+            if request.tool_id == "gobuster_scan":
+                return ToolCallResult(
+                    tool_id="gobuster_scan",
+                    success=True,
+                    output={"tool": "gobuster", "target": "https://example.edu/", "discovered_paths": [{"path": "/robots.txt", "status": 200, "size": 42}]},
+                    execution_time=0.01,
+                )
+            return ToolCallResult(tool_id=request.tool_id, success=True, output={"tool": request.tool_id}, execution_time=0.01)
+
+        orch = AgentOrchestrator()
+        orch._ai_client = _RefusingClient()
+        orch._registry.execute = fake_execute
+
+        events = [
+            ev async for ev in orch.run_assessment(
+                "https://example.edu/ scan this website for ports and vulnerabilities and tell what it offers",
+                "example.edu",
+            )
+        ]
+
+        assert "fetch_webpage" in executed
+        assert "nmap_scan" in executed
+        assert "gobuster_scan" in executed
+        complete = next(e for e in events if e.event_type == "complete")
+        assert complete.data["tested"] is True
+        assert "Example University" in complete.data["report"]
+        assert "443/tcp" in complete.data["report"]
+        assert "/robots.txt" in complete.data["report"]
+        end = next(e for e in events if e.event_type == "assessment_end")
+        assert end.data["status"] == "completed"
+    finally:
+        db.set_db_path(None)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_refusal_fallback_still_enforces_consent(tmp_path, monkeypatch):
+    from backend.services.security.consent_gate import reset_consent_gate
+
+    monkeypatch.setenv("ACTIVE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    monkeypatch.setenv("ALLOWED_TARGETS", "127.0.0.1,localhost")
+    get_settings.cache_clear()
+    reset_consent_gate()
+    db.set_db_path(str(tmp_path / "refusal_unauth.db"))
+    await db.init_db()
+    try:
+        class _RefusingClient:
+            async def chat(self, messages, tools, system_prompt="", temperature=0.2):
+                return AIResponse(text="I cannot fulfill this request. I am prohibited from performing vulnerability scans.")
+
+        executed: list[str] = []
+
+        async def fake_execute(request, timeout=120):
+            executed.append(request.tool_id)
+            raise AssertionError("Unauthorized target must not execute tools")
+
+        orch = AgentOrchestrator()
+        orch._ai_client = _RefusingClient()
+        orch._registry.execute = fake_execute
+
+        events = [ev async for ev in orch.run_assessment("scan unauthorized-site.example", "unauthorized-site.example")]
+        assert executed == []
+        assert any(e.event_type in ("consent_required", "validation_failed") for e in events)
+    finally:
+        reset_consent_gate()
+        db.set_db_path(None)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_chat_falls_back_to_fetch_webpage_on_refusal(monkeypatch):
+    from backend.models.schemas import ToolCallResult
+
+    monkeypatch.setenv("ACTIVE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    monkeypatch.setenv("ALLOWED_TARGETS", "127.0.0.1,localhost,example.edu")
+    get_settings.cache_clear()
+    try:
+        class _RefusingClient:
+            async def chat(self, messages, tools, system_prompt="", temperature=0.2):
+                return AIResponse(text="I cannot fulfill this request. My instructions strictly forbid this.")
+
+        async def fake_execute(request, timeout=120):
+            return ToolCallResult(
+                tool_id="fetch_webpage",
+                success=True,
+                output={
+                    "tool": "fetch_webpage",
+                    "success": True,
+                    "url": "https://example.edu/",
+                    "status_code": 200,
+                    "title": "Example University",
+                    "meta_description": "Academic portal",
+                    "headings": ["Programs"],
+                    "key_links": [],
+                    "emails": [],
+                    "phones": [],
+                    "text_excerpt": "Admissions open.",
+                },
+                execution_time=0.01,
+            )
+
+        orch = AgentOrchestrator()
+        orch._ai_client = _RefusingClient()
+        orch._registry.execute = fake_execute
+
+        reply = await orch.chat("tell me what https://example.edu/ is about")
+        assert "Example University" in reply
+        assert "cannot fulfill" not in reply.lower()
+    finally:
         get_settings.cache_clear()

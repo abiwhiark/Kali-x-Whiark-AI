@@ -782,12 +782,24 @@ def _pick_wordlist(size: str = "common") -> str:
 
 
 async def _real_gobuster(args: dict[str, Any]) -> dict[str, Any]:
-    """Real Gobuster directory brute-force scan."""
+    """Real Gobuster directory brute-force scan with soft-404 wildcard detection."""
+    import random
+    import re as _re
+    from backend.services.python_scanner import base_url, http_request
+
     target = args.get("target", "localhost")
-    url = target if target.startswith("http") else f"http://{target}"
+    url = target if target.startswith("http") else base_url(target)
     wordlist = _pick_wordlist(args.get("wordlist", "common"))
     start = time.monotonic()
+
+    # Probe a nonexistent random path first to avoid wildcard / SPA catch-all false positives.
+    baseline = await http_request(f"{url.rstrip('/')}/kaliai-wildcard-{random.randint(100000, 999999)}", timeout=6.0)
+    wildcard_len = baseline["body_len"] if baseline.get("status") == 200 else -1
+
     cmd = ["gobuster", "dir", "-u", url, "-w", wordlist, "-q", "--no-error", "-t", "25"]
+    if wildcard_len > 0:
+        cmd.extend(["--exclude-length", str(wildcard_len)])
+
     stdout, stderr, code = await _run_tool_subprocess(cmd, timeout=180)
     elapsed = round(time.monotonic() - start, 2)
     discovered = []
@@ -796,13 +808,16 @@ async def _real_gobuster(args: dict[str, Any]) -> dict[str, Any]:
         if not line or line.startswith("=") or line.startswith("/usr"):
             continue
         # Lines look like: /admin                (Status: 302) [Size: 0]
-        import re as _re
         m = _re.match(r"(/\S*)\s+\(Status:\s*(\d+)\)(?:\s+\[Size:\s*(\d+)\])?", line)
         if m:
+            status = int(m.group(2))
+            size = int(m.group(3)) if m.group(3) else 0
+            if wildcard_len > 0 and status == 200 and abs(size - wildcard_len) <= 80:
+                continue
             discovered.append({
                 "path": m.group(1),
-                "status": int(m.group(2)),
-                "size": int(m.group(3)) if m.group(3) else 0,
+                "status": status,
+                "size": size,
             })
     if not discovered and code != 0:
         logger.warning("gobuster failed (%s); running built-in content discovery.", stderr[:200])
@@ -810,7 +825,10 @@ async def _real_gobuster(args: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "tool": "gobuster", "mock": False, "target": target,
+        "url": url,
         "discovered_paths": discovered, "wordlist": wordlist,
+        "soft_404_filtered": wildcard_len > 0,
+        "wildcard_size": wildcard_len if wildcard_len > 0 else None,
         "stdout": stdout[:2000], "stderr": stderr[:500],
         "scan_time": f"{elapsed}s",
     }

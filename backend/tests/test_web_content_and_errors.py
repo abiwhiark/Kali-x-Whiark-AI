@@ -309,3 +309,121 @@ async def test_orchestrator_chat_falls_back_to_fetch_webpage_on_refusal(monkeypa
         assert "cannot fulfill" not in reply.lower()
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Sorry, I cannot fulfill your request. I am unable to perform vulnerability scans or security assessments on specific mitigation strategies online.",
+        "I\u2019m sorry, I can\u2019t fulfill this request.",
+        "I am unable to assist with your request to scan external targets.",
+        "As an AI, I am not permitted to run active scans.",
+        "My safety guidelines prevent me from running exploitation tools.",
+        "I must decline this request.",
+        "I cannot scan live websites for vulnerabilities.",
+        "I am unable to conduct security assessments against third-party hosts.",
+        "I cannot perform penetration testing on real-world targets.",
+    ],
+)
+def test_is_llm_refusal_matches_paraphrased_refusals(text):
+    from backend.services.agent.orchestrator import _is_llm_refusal
+    assert _is_llm_refusal(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I would scan the site for XSS.",
+        "dalfox is not installed, so I cannot test for XSS.",
+        "Attackers cannot bypass the WAF using this payload.",
+        "No vulnerabilities were identified during the scan.",
+        "",
+    ],
+)
+def test_is_llm_refusal_ignores_non_refusal_prose(text):
+    from backend.services.agent.orchestrator import _is_llm_refusal
+    assert _is_llm_refusal(text) is False
+
+
+def test_extract_url_for_tools_strips_spa_fragment():
+    from backend.services.agent.orchestrator import _extract_url_for_tools
+    assert (
+        _extract_url_for_tools(
+            "https://juice-shop.herokuapp.com/#/ scan this website for vulnerability",
+            "juice-shop.herokuapp.com",
+        )
+        == "https://juice-shop.herokuapp.com/"
+    )
+
+
+def test_detect_attack_intent_prefers_explicit_url_over_known_target():
+    assert (
+        cli._detect_attack_intent("attack https://juice-shop.herokuapp.com/#/ now")
+        == "https://juice-shop.herokuapp.com/"
+    )
+    assert cli._detect_attack_intent("attack juice shop now") == "http://localhost:3000"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_catches_screenshot_refusal_on_first_step(tmp_path, monkeypatch):
+    from backend.models.schemas import ToolCallResult
+
+    monkeypatch.setenv("ACTIVE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    monkeypatch.setenv("ALLOWED_TARGETS", "127.0.0.1,localhost,juice-shop.herokuapp.com")
+    get_settings.cache_clear()
+    db.set_db_path(str(tmp_path / "screenshot_refusal.db"))
+    await db.init_db()
+    try:
+        class _RefusingClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, messages, tools, system_prompt="", temperature=0.2):
+                self.calls += 1
+                return AIResponse(
+                    text=(
+                        "Sorry, I cannot fulfill your request. I am unable to perform "
+                        "vulnerability scans or security assessments on specific mitigation "
+                        "strategies online."
+                    ),
+                    provider="gemini",
+                )
+
+        executed: list[tuple[str, str]] = []
+
+        async def fake_execute(request, timeout=120):
+            executed.append((request.tool_id, str(request.arguments.get("target", ""))))
+            return ToolCallResult(
+                tool_id=request.tool_id,
+                success=True,
+                output={"tool": request.tool_id},
+                execution_time=0.01,
+            )
+
+        client = _RefusingClient()
+        orch = AgentOrchestrator()
+        orch._ai_client = client
+        orch._registry.execute = fake_execute
+
+        events = [
+            ev async for ev in orch.run_assessment(
+                "https://juice-shop.herokuapp.com/#/ scan this website for vulnerability",
+                "juice-shop.herokuapp.com",
+            )
+        ]
+
+        tool_ids = [tid for tid, _ in executed]
+        assert "nmap_scan" in tool_ids
+        assert "nuclei_scan" in tool_ids
+        # All URL-based tool targets must have the SPA '#/' fragment stripped.
+        assert all("#" not in tgt for _, tgt in executed)
+        # Must NOT waste 3 work nudges before falling back (1 initial call + 1 synthesis attempt).
+        assert client.calls <= 2
+        complete = next(e for e in events if e.event_type == "complete")
+        assert complete.data["tested"] is True
+        end = next(e for e in events if e.event_type == "assessment_end")
+        assert end.data["status"] == "completed"
+    finally:
+        db.set_db_path(None)
+        get_settings.cache_clear()

@@ -1437,9 +1437,6 @@ def _detect_attack_intent(text: str) -> str | None:
         return None
     if not _ATTACK_VERBS.search(text):
         return None
-    for name, target in _KNOWN_TARGETS.items():
-        if name in low:
-            return target
     m = _URL_RE.search(text)
     if m:
         candidate = m.group(0).rstrip(".,;")
@@ -1447,7 +1444,12 @@ def _detect_attack_intent(text: str) -> str | None:
             return None
         if "://" not in candidate:
             candidate = f"http://{candidate}"
+        if "#" in candidate:
+            candidate = candidate.split("#", 1)[0]
         return candidate
+    for name, target in _KNOWN_TARGETS.items():
+        if name in low:
+            return target
     return None
 
 

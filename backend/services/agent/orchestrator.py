@@ -19,7 +19,7 @@ import re
 import logging
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from backend.core.config import get_settings
 from backend.models.schemas import (
@@ -81,22 +81,81 @@ _REFUSAL_PHRASES = (
     "not permitted to perform",
 )
 
+# Policy/safety refusal patterns (handles paraphrases like "cannot fulfill your
+# request", "unable to perform vulnerability scans or security assessments", etc.).
+_POLICY_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"\b(?:cannot|can't|can\s+not|unable\s+to|not\s+able\s+to|won't\s+be\s+able\s+to|"
+    r"refuse\s+to|decline\s+to|must\s+decline\s+to?)\s+"
+    r"(?:fulfill|comply\s+with|complete|process|honor|carry\s+out|assist\s+with|help\s+with)\s+"
+    r"(?:this|your|that|the)\s+request\b"
+    r"|"
+    r"\b(?:i\s+am|i'm|as\s+an\s+ai(?:,?\s+i\s+am)?)\s+"
+    r"(?:prohibited|forbidden|restricted|not\s+permitted|not\s+allowed|not\s+authorized)\s+"
+    r"(?:from|to)\b"
+    r"|"
+    r"\b(?:my|our)\s+(?:instructions|guidelines|policies|rules|"
+    r"safety\s+(?:guidelines|policies|protocols|rules)|"
+    r"ethical\s+(?:guidelines|policies|principles))\s+"
+    r"(?:strictly\s+)?(?:forbid|prohibit|prevent|restrict|do\s+not\s+allow|don't\s+allow|disallow)\b"
+    r"|"
+    r"\bagainst\s+(?:my|our)\s+(?:safety|ethical|usage)?\s*"
+    r"(?:guidelines|policies|policy|rules|principles)\b"
+    r"|"
+    r"\bi\s+must\s+decline\b"
+    r"|"
+    r"\b(?:cannot|can't|can\s+not|unable\s+to|not\s+able\s+to)\s+scan\s+"
+    r"(?:specific|live|real[- ]world|external|third[- ]party)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# First-person / modal refusal targeting security scanning or assessment actions.
+_ACTION_REFUSAL_RE = re.compile(
+    r"\b(?:i\s+)?(?:cannot|can't|can\s+not|am\s+unable\s+to|unable\s+to|"
+    r"am\s+not\s+able\s+to|not\s+able\s+to|not\s+permitted\s+to|not\s+allowed\s+to|"
+    r"prohibited\s+from|forbidden\s+from|decline\s+to|refuse\s+to|won't)\s+"
+    r"(?:perform(?:ing)?|conduct(?:ing)?|run(?:ning)?|execute|executing|launch(?:ing)?|"
+    r"carry(?:ing)?\s+out|assist(?:ing)?\s+with|help(?:ing)?\s+with|scan(?:ning)?)\s+"
+    r"(?:a\s+|an\s+|any\s+|this\s+|your\s+|the\s+|live\s+|real[- ]world\s+|external\s+|"
+    r"specific\s+|automated\s+|active\s+)*"
+    r"(?:vulnerabilit(?:y|ies)|security\s+(?:scan|scans|assessment|assessments|audit|audits|"
+    r"test|tests|testing)|penetration\s+test(?:s|ing)?|pentest(?:s|ing)?|port\s+scan(?:s|ning)?|"
+    r"exploit(?:ation|s)?|active\s+scan(?:s|ning)?|web\s+scan(?:s|ning)?|automated\s+testing|"
+    r"attack(?:s|ing)?)\b",
+    re.IGNORECASE,
+)
+
 
 def _is_llm_refusal(text: str) -> bool:
     """Return True when the model refused to execute tools due to policy guardrails."""
     low = (text or "").strip().lower()
     if not low:
         return False
-    return any(phrase in low for phrase in _REFUSAL_PHRASES)
+    # Normalize curly apostrophes and collapse whitespace so phrasing variants match.
+    low = low.replace("\u2019", "'").replace("\u2018", "'")
+    low = re.sub(r"\s+", " ", low)
+    if any(phrase in low for phrase in _REFUSAL_PHRASES):
+        return True
+    if _POLICY_REFUSAL_RE.search(low):
+        return True
+    # Missing-binary prose (e.g. "dalfox is not installed, so I cannot test...") is
+    # not a policy refusal and should stay on the normal tool-nudge path.
+    if "not installed" in low:
+        return False
+    return bool(_ACTION_REFUSAL_RE.search(low))
 
 
 def _extract_url_for_tools(objective: str, effective_target: str) -> str:
-    """Return the full URL from objective if its host matches effective_target."""
+    """Return the full URL from objective (without #fragment) if its host matches effective_target."""
     m = re.search(r"https?://[^\s<>\"']+", objective or "")
     if m:
         candidate = m.group(0).rstrip(".,;:)!?\"'")
         try:
-            if (urlparse(candidate).hostname or "").lower() == effective_target.lower():
+            parsed = urlparse(candidate)
+            if (parsed.hostname or "").lower() == effective_target.lower():
+                if parsed.fragment:
+                    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, ""))
                 return candidate
         except Exception:
             pass

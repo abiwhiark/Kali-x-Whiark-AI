@@ -427,3 +427,121 @@ async def test_orchestrator_catches_screenshot_refusal_on_first_step(tmp_path, m
     finally:
         db.set_db_path(None)
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_tools_first_runs_scans_before_llm_and_survives_llm_failure(tmp_path, monkeypatch):
+    from backend.models.schemas import ToolCallResult
+
+    monkeypatch.setenv("ACTIVE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    monkeypatch.setenv("ALLOWED_TARGETS", "127.0.0.1,localhost,juice-shop.herokuapp.com")
+    get_settings.cache_clear()
+    db.set_db_path(str(tmp_path / "tools_first.db"))
+    await db.init_db()
+    try:
+        timeline: list[str] = []
+
+        class _BrokenClient:
+            async def chat(self, messages, tools, system_prompt="", temperature=0.2):
+                timeline.append("llm")
+                # Even a totally failing or refusing LLM must not block the scan.
+                assert tools == []
+                raise RuntimeError("HTTP 429 RESOURCE_EXHAUSTED")
+
+        executed: list[tuple[str, str]] = []
+
+        async def fake_execute(request, timeout=120):
+            timeline.append(f"tool:{request.tool_id}")
+            executed.append((request.tool_id, str(request.arguments.get("target", ""))))
+            if request.tool_id == "nmap_scan":
+                return ToolCallResult(
+                    tool_id="nmap_scan",
+                    success=True,
+                    output={"tool": "nmap", "target": "juice-shop.herokuapp.com", "ports": [{"port": 443, "state": "open", "service": "https"}]},
+                    execution_time=0.01,
+                )
+            return ToolCallResult(tool_id=request.tool_id, success=True, output={"tool": request.tool_id}, execution_time=0.01)
+
+        orch = AgentOrchestrator()
+        orch._ai_client = _BrokenClient()
+        orch._registry.execute = fake_execute
+
+        events = [
+            ev async for ev in orch.run_assessment(
+                "https://juice-shop.herokuapp.com/#/ scan this website for vulnerability",
+                "juice-shop.herokuapp.com",
+                tools_first=True,
+            )
+        ]
+
+        tool_ids = [tid for tid, _ in executed]
+        assert "fetch_webpage" in tool_ids
+        assert "nmap_scan" in tool_ids
+        assert "nuclei_scan" in tool_ids
+        assert all("#" not in tgt for _, tgt in executed)
+        # All tools MUST run before the LLM is called once for summarization.
+        assert timeline.index("llm") == len(timeline) - 1
+        assert timeline.count("llm") == 1
+        complete = next(e for e in events if e.event_type == "complete")
+        assert complete.data["tested"] is True
+        assert "443/tcp" in complete.data["report"]
+        end = next(e for e in events if e.event_type == "assessment_end")
+        assert end.data["status"] == "completed"
+        assert end.data["telemetry"]["llm_calls"] == 1
+    finally:
+        db.set_db_path(None)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_tools_first_still_enforces_consent_gate(tmp_path, monkeypatch):
+    from backend.services.security.consent_gate import reset_consent_gate
+
+    monkeypatch.setenv("ACTIVE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    monkeypatch.setenv("ALLOWED_TARGETS", "127.0.0.1,localhost")
+    get_settings.cache_clear()
+    reset_consent_gate()
+    db.set_db_path(str(tmp_path / "tools_first_unauth.db"))
+    await db.init_db()
+    try:
+        executed: list[str] = []
+
+        async def fake_execute(request, timeout=120):
+            executed.append(request.tool_id)
+            raise AssertionError("Unauthorized target must not execute tools")
+
+        orch = AgentOrchestrator()
+        orch._registry.execute = fake_execute
+
+        events = [
+            ev async for ev in orch.run_assessment(
+                "scan unauthorized-site.example",
+                "unauthorized-site.example",
+                tools_first=True,
+            )
+        ]
+
+        assert executed == []
+        assert any(e.event_type == "consent_required" for e in events)
+        end = next(e for e in events if e.event_type == "assessment_end")
+        assert end.data["status"] == "failed"
+    finally:
+        reset_consent_gate()
+        db.set_db_path(None)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_cli_run_assessment_uses_tools_first():
+    captured: dict[str, object] = {}
+
+    class _FakeOrchestrator:
+        async def run_assessment(self, **kwargs):
+            captured.update(kwargs)
+            if False:
+                yield None
+
+    await cli.run_assessment(_FakeOrchestrator(), "scan https://example.com", "example.com")
+    assert captured["tools_first"] is True

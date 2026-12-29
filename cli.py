@@ -1036,7 +1036,7 @@ async def run_assessment(orchestrator, objective: str, target: str | None, histo
 
     try:
         last_report = ""
-        async for event in orchestrator.run_assessment(objective=clean_obj, target=target):
+        async for event in orchestrator.run_assessment(objective=clean_obj, target=target, tools_first=True):
             render_event(event.event_type, event.data)
             if event.event_type == "complete" and event.data.get("report"):
                 last_report = event.data.get("report")

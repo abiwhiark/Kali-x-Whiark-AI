@@ -702,11 +702,228 @@ class AgentOrchestrator:
             logger.debug("Defensive post-fallback synthesis skipped", exc_info=True)
         return deterministic
 
+    async def _run_deterministic_pipeline(
+        self,
+        *,
+        assessment: Assessment,
+        profile: TargetProfile,
+        objective: str,
+        effective_target: str,
+        step_number: int,
+        executed_tools: set[str],
+        executed_calls: set[tuple[str, str]],
+        provider_label: str,
+        reason_message: str,
+        tool_reasoning: str,
+        refusal_text: str = "",
+        telemetry: dict[str, Any] | None = None,
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """Run authorized security tools deterministically, then summarize with the LLM.
+
+        Every tool call still passes SecurityValidator (allowlist, ConsentGate, limits)
+        and RiskLevel approval. If the LLM fails, refuses, or hits rate limits during
+        post-scan summarization, the deterministic Markdown summary is emitted instead.
+        """
+        yield AgentEvent(
+            event_type="thinking",
+            data={"step": step_number, "message": reason_message},
+        )
+        url_target = _extract_url_for_tools(objective, effective_target)
+        fallback_plan = self._select_fallback_tools(profile, objective, url_target, effective_target)
+        tool_snapshots: dict[str, Any] = {}
+        last_page_summary: dict[str, Any] | None = None
+        consent_aborted = False
+
+        for fb_tool_id, fb_args in fallback_plan:
+            if not self._registry.tool_exists(fb_tool_id):
+                continue
+            fb_call_key = (fb_tool_id, json.dumps(fb_args, sort_keys=True, default=str))
+            if fb_call_key in executed_calls:
+                continue
+
+            self._validator.increment_iteration()
+            step_number += 1
+            fb_req = ToolCallRequest(
+                tool_id=fb_tool_id,
+                arguments=fb_args,
+                target=fb_args.get("target", effective_target),
+            )
+            validation = self._validator.validate(fb_req)
+            if not validation.is_valid:
+                error_msgs = validation.errors
+                if any(e.startswith("CONSENT_REQUIRED:") for e in error_msgs):
+                    consent_target = next(
+                        (e.split(":", 1)[1] for e in error_msgs if e.startswith("CONSENT_REQUIRED:")),
+                        effective_target,
+                    )
+                    from backend.services.security.consent_gate import ConsentGate
+                    disclaimer = ConsentGate.DISCLAIMER.format(target=consent_target)
+                    consent_report = (
+                        f"# ⚠️ Authorization Required\n\n"
+                        f"You are about to scan **`{consent_target}`**.\n\n"
+                        f"```\n{disclaimer}\n```\n\n"
+                        f"**To authorize this scan:** Reply with one of:\n"
+                        f"- `yes` / `authorized` / `i have permission`\n"
+                        f"- Then re-run your scan command.\n\n"
+                        f"**Command to authorize:**\n"
+                        f"```\ntarget {consent_target}\n```"
+                    )
+                    assessment.status = AssessmentStatus.FAILED
+                    assessment.report = consent_report
+                    assessment.updated_at = datetime.now(timezone.utc)
+                    await update_assessment(assessment)
+                    yield AgentEvent(
+                        event_type="consent_required",
+                        data={"target": consent_target, "report": consent_report, "step": step_number},
+                    )
+                    yield AgentEvent(
+                        event_type="complete",
+                        data={
+                            "report": consent_report,
+                            "summary": f"Authorization required for {consent_target}",
+                            "step": step_number,
+                            "total_tool_calls": 0,
+                            "total_findings": 0,
+                        },
+                    )
+                    consent_aborted = True
+                    break
+                yield AgentEvent(
+                    event_type="validation_failed",
+                    data={
+                        "tool_id": fb_tool_id,
+                        "errors": error_msgs,
+                        "step": step_number,
+                        "target": effective_target,
+                    },
+                )
+                if any("Maximum" in e for e in error_msgs):
+                    break
+                continue
+
+            tool_defn = self._registry.get_definition(fb_tool_id)
+            approved, deny_reason = await self._check_risk_approval(tool_defn, fb_args)
+            if not approved:
+                yield AgentEvent(
+                    event_type="validation_failed",
+                    data={
+                        "tool_id": fb_tool_id,
+                        "errors": [deny_reason],
+                        "step": step_number,
+                        "target": effective_target,
+                    },
+                )
+                continue
+
+            self._validator.increment_tool_call()
+            yield AgentEvent(
+                event_type="tool_start",
+                data={
+                    "tool_id": fb_tool_id,
+                    "arguments": fb_args,
+                    "step": step_number,
+                    "ai_reasoning": tool_reasoning.format(tool_id=fb_tool_id),
+                },
+            )
+            timeout = tool_defn.timeout if tool_defn else 120
+            result = await self._registry.execute(fb_req, timeout=timeout)
+            new_findings = FindingNormalizer.normalize(
+                tool_id=fb_tool_id,
+                output=result.output,
+                target=effective_target,
+            )
+            if new_findings:
+                all_findings = assessment.findings + new_findings
+                deduped = FindingCorrelator.deduplicate(all_findings)
+                correlated = FindingCorrelator.correlate_cross_tool_evidence(deduped)
+                assessment.findings = FindingCorrelator.prioritize(correlated)
+                yield AgentEvent(
+                    event_type="finding",
+                    data={
+                        "findings": [f.model_dump(mode="json") for f in assessment.findings],
+                        "new_count": len(new_findings),
+                        "total_count": len(assessment.findings),
+                    },
+                )
+            assessment.steps.append(AgentStep(
+                step_number=step_number,
+                action="tool_call",
+                description=f"Executed {fb_tool_id} against {fb_req.target}",
+                tool_call=fb_req,
+                tool_result=result,
+                ai_reasoning="Authorized deterministic assessment pipeline.",
+            ))
+            yield AgentEvent(
+                event_type="tool_result",
+                data={
+                    "tool_id": fb_tool_id,
+                    "success": result.success,
+                    "output": result.output,
+                    "error": result.error,
+                    "execution_time": result.execution_time,
+                    "step": step_number,
+                    "findings_extracted": len(new_findings),
+                },
+            )
+            executed_tools.add(fb_tool_id)
+            executed_calls.add(fb_call_key)
+            if result.success and isinstance(result.output, dict):
+                tool_snapshots[fb_tool_id] = result.output
+                if fb_tool_id == "fetch_webpage":
+                    last_page_summary = result.output
+
+        if consent_aborted:
+            return
+
+        tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
+        if tested:
+            import time as _time
+            _t0 = _time.monotonic()
+            analysis_md = await self._synthesize_observed_results(
+                objective, effective_target, last_page_summary, tool_snapshots, assessment.findings
+            )
+            if telemetry is not None:
+                telemetry["llm_calls"] += 1
+                telemetry["llm_latency_ms"] = round(
+                    telemetry["llm_latency_ms"] + (_time.monotonic() - _t0) * 1000.0, 1
+                )
+            generated_report = (
+                ReportGenerator.generate_markdown(assessment, provider=provider_label)
+                if assessment.findings else ""
+            )
+            if analysis_md and generated_report:
+                report_md = f"{generated_report}\n\n## 6. Technical Analysis & Website Summary\n\n{analysis_md}"
+            else:
+                report_md = analysis_md or generated_report or "Assessment finalized."
+        else:
+            report_md = self._completion_report(assessment, refusal_text, tested, provider=provider_label)
+
+        assessment.report = report_md
+        assessment.status = _final_status(tested)
+        assessment.steps.append(AgentStep(
+            step_number=step_number,
+            action="complete",
+            description="Completed via authorized deterministic assessment pipeline",
+            ai_reasoning=report_md[:500],
+        ))
+        yield AgentEvent(
+            event_type="complete",
+            data={
+                "report": report_md,
+                "summary": report_md[:400],
+                "step": step_number,
+                "total_tool_calls": self._validator.tool_calls_count,
+                "total_findings": len(assessment.findings),
+                "tested": tested,
+            },
+        )
+
     async def run_assessment(
         self,
         objective: str,
         target: str | None = None,
         resume_assessment_id: str | None = None,
+        tools_first: bool = False,
     ) -> AsyncGenerator[AgentEvent, None]:
         """
         Run the autonomous agent loop using HexStrike-style IntelligentDecisionEngine.
@@ -982,6 +1199,38 @@ class AgentOrchestrator:
         ])
 
         try:
+            # Tools-first, LLM-second: execute authorized security tools directly so
+            # cloud LLM refusals, rate limits, or preview-model errors can never block
+            # a scan from running. The LLM only summarizes already-collected output.
+            if tools_first and not is_local_os_task and not self.is_demo_mode and resumed_prior is None:
+                async for _ev in self._run_deterministic_pipeline(
+                    assessment=assessment,
+                    profile=profile,
+                    objective=objective,
+                    effective_target=effective_target,
+                    step_number=step_number,
+                    executed_tools=executed_tools,
+                    executed_calls=executed_calls,
+                    provider_label=provider_label,
+                    reason_message="Tools-first mode — executing authorized security tools directly...",
+                    tool_reasoning="Tools-first authorized execution of {tool_id}.",
+                    telemetry=telemetry,
+                ):
+                    yield _ev
+                assessment.updated_at = datetime.now(timezone.utc)
+                await update_assessment(assessment)
+                yield AgentEvent(
+                    event_type="assessment_end",
+                    data={
+                        "assessment_id": assessment.id,
+                        "status": assessment.status.value,
+                        "total_steps": len(assessment.steps),
+                        "total_findings": len(assessment.findings),
+                        "telemetry": telemetry,
+                    },
+                )
+                return
+
             while step_number < max_iterations:
                 self._validator.increment_iteration()
                 step_number += 1
@@ -1441,194 +1690,21 @@ class AgentOrchestrator:
                     # with NOTHING WAS TESTED. Generic non-refusal prose still uses the nudge budget.
                     tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
                     if not tested and not self.is_demo_mode and _is_llm_refusal(text) and not is_local_os_task:
-                        yield AgentEvent(
-                            event_type="thinking",
-                            data={
-                                "step": step_number,
-                                "message": "AI declined tool selection — executing authorized assessment pipeline directly...",
-                            },
-                        )
-                        url_target = _extract_url_for_tools(objective, effective_target)
-                        fallback_plan = self._select_fallback_tools(profile, objective, url_target, effective_target)
-                        tool_snapshots: dict[str, Any] = {}
-                        consent_aborted = False
-
-                        for fb_tool_id, fb_args in fallback_plan:
-                            if not self._registry.tool_exists(fb_tool_id):
-                                continue
-                            fb_call_key = (fb_tool_id, json.dumps(fb_args, sort_keys=True, default=str))
-                            if fb_call_key in executed_calls:
-                                continue
-
-                            self._validator.increment_iteration()
-                            step_number += 1
-                            fb_req = ToolCallRequest(
-                                tool_id=fb_tool_id,
-                                arguments=fb_args,
-                                target=fb_args.get("target", effective_target),
-                            )
-                            validation = self._validator.validate(fb_req)
-                            if not validation.is_valid:
-                                error_msgs = validation.errors
-                                if any(e.startswith("CONSENT_REQUIRED:") for e in error_msgs):
-                                    consent_target = next(
-                                        (e.split(":", 1)[1] for e in error_msgs if e.startswith("CONSENT_REQUIRED:")),
-                                        effective_target,
-                                    )
-                                    from backend.services.security.consent_gate import ConsentGate
-                                    disclaimer = ConsentGate.DISCLAIMER.format(target=consent_target)
-                                    consent_report = (
-                                        f"# ⚠️ Authorization Required\n\n"
-                                        f"You are about to scan **`{consent_target}`**.\n\n"
-                                        f"```\n{disclaimer}\n```\n\n"
-                                        f"**To authorize this scan:** Reply with one of:\n"
-                                        f"- `yes` / `authorized` / `i have permission`\n"
-                                        f"- Then re-run your scan command.\n\n"
-                                        f"**Command to authorize:**\n"
-                                        f"```\ntarget {consent_target}\n```"
-                                    )
-                                    assessment.status = AssessmentStatus.FAILED
-                                    assessment.report = consent_report
-                                    assessment.updated_at = datetime.now(timezone.utc)
-                                    await update_assessment(assessment)
-                                    yield AgentEvent(
-                                        event_type="consent_required",
-                                        data={"target": consent_target, "report": consent_report, "step": step_number},
-                                    )
-                                    yield AgentEvent(
-                                        event_type="complete",
-                                        data={
-                                            "report": consent_report,
-                                            "summary": f"Authorization required for {consent_target}",
-                                            "step": step_number,
-                                            "total_tool_calls": 0,
-                                            "total_findings": 0,
-                                        },
-                                    )
-                                    consent_aborted = True
-                                    break
-                                yield AgentEvent(
-                                    event_type="validation_failed",
-                                    data={
-                                        "tool_id": fb_tool_id,
-                                        "errors": error_msgs,
-                                        "step": step_number,
-                                        "target": effective_target,
-                                    },
-                                )
-                                if any("Maximum" in e for e in error_msgs):
-                                    break
-                                continue
-
-                            tool_defn = self._registry.get_definition(fb_tool_id)
-                            approved, deny_reason = await self._check_risk_approval(tool_defn, fb_args)
-                            if not approved:
-                                yield AgentEvent(
-                                    event_type="validation_failed",
-                                    data={
-                                        "tool_id": fb_tool_id,
-                                        "errors": [deny_reason],
-                                        "step": step_number,
-                                        "target": effective_target,
-                                    },
-                                )
-                                continue
-
-                            self._validator.increment_tool_call()
-                            yield AgentEvent(
-                                event_type="tool_start",
-                                data={
-                                    "tool_id": fb_tool_id,
-                                    "arguments": fb_args,
-                                    "step": step_number,
-                                    "ai_reasoning": f"Direct authorized execution of {fb_tool_id} after model refusal.",
-                                },
-                            )
-                            timeout = tool_defn.timeout if tool_defn else 120
-                            result = await self._registry.execute(fb_req, timeout=timeout)
-                            new_findings = FindingNormalizer.normalize(
-                                tool_id=fb_tool_id,
-                                output=result.output,
-                                target=effective_target,
-                            )
-                            if new_findings:
-                                all_findings = assessment.findings + new_findings
-                                deduped = FindingCorrelator.deduplicate(all_findings)
-                                correlated = FindingCorrelator.correlate_cross_tool_evidence(deduped)
-                                assessment.findings = FindingCorrelator.prioritize(correlated)
-                                yield AgentEvent(
-                                    event_type="finding",
-                                    data={
-                                        "findings": [f.model_dump(mode="json") for f in assessment.findings],
-                                        "new_count": len(new_findings),
-                                        "total_count": len(assessment.findings),
-                                    },
-                                )
-                            assessment.steps.append(AgentStep(
-                                step_number=step_number,
-                                action="tool_call",
-                                description=f"Executed {fb_tool_id} against {fb_req.target}",
-                                tool_call=fb_req,
-                                tool_result=result,
-                                ai_reasoning="Authorized deterministic assessment fallback.",
-                            ))
-                            yield AgentEvent(
-                                event_type="tool_result",
-                                data={
-                                    "tool_id": fb_tool_id,
-                                    "success": result.success,
-                                    "output": result.output,
-                                    "error": result.error,
-                                    "execution_time": result.execution_time,
-                                    "step": step_number,
-                                    "findings_extracted": len(new_findings),
-                                },
-                            )
-                            executed_tools.add(fb_tool_id)
-                            executed_calls.add(fb_call_key)
-                            if result.success and isinstance(result.output, dict):
-                                tool_snapshots[fb_tool_id] = result.output
-                                if fb_tool_id == "fetch_webpage":
-                                    last_page_summary = result.output
-
-                        if consent_aborted:
-                            break
-
-                        tested = bool(executed_tools - _INFORMATIONAL_TOOLS)
-                        if tested:
-                            analysis_md = await self._synthesize_observed_results(
-                                objective, effective_target, last_page_summary, tool_snapshots, assessment.findings
-                            )
-                            generated_report = (
-                                ReportGenerator.generate_markdown(assessment, provider=provider_label)
-                                if assessment.findings else ""
-                            )
-                            if analysis_md and generated_report:
-                                report_md = f"{generated_report}\n\n## 6. Technical Analysis & Website Summary\n\n{analysis_md}"
-                            else:
-                                report_md = analysis_md or generated_report or "Assessment finalized."
-                        else:
-                            report_md = self._completion_report(assessment, text, tested, provider=provider_label)
-
-                        assessment.report = report_md
-                        assessment.status = _final_status(tested)
-                        assessment.steps.append(AgentStep(
+                        async for _ev in self._run_deterministic_pipeline(
+                            assessment=assessment,
+                            profile=profile,
+                            objective=objective,
+                            effective_target=effective_target,
                             step_number=step_number,
-                            action="complete",
-                            description="Completed via authorized deterministic assessment pipeline",
-                            ai_reasoning=report_md[:500],
-                        ))
-                        yield AgentEvent(
-                            event_type="complete",
-                            data={
-                                "report": report_md,
-                                "summary": report_md[:400],
-                                "step": step_number,
-                                "total_tool_calls": self._validator.tool_calls_count,
-                                "total_findings": len(assessment.findings),
-                                "tested": tested,
-                            },
-                        )
+                            executed_tools=executed_tools,
+                            executed_calls=executed_calls,
+                            provider_label=provider_label,
+                            reason_message="AI declined tool selection — executing authorized assessment pipeline directly...",
+                            tool_reasoning="Direct authorized execution of {tool_id} after model refusal.",
+                            refusal_text=text,
+                            telemetry=telemetry,
+                        ):
+                            yield _ev
                         break
 
                     if not tested and not self.is_demo_mode and work_nudges < _MAX_WORK_NUDGES:

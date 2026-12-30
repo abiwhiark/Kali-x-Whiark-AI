@@ -1544,12 +1544,60 @@ async def _run_live_attack(target: str, deep: bool = False) -> None:
         rprint("")
         return
     except Exception as exc:
-        rprint(f"  [bold red]Attack failed:[/bold red] {type(exc).__name__}: {exc}")
+        rprint(f"  [bold red]Backend pipeline failed:[/bold red] {type(exc).__name__}: {exc}")
+        rprint("  [cyan]Falling back to deterministic kali_attack engine (no LLM)...[/cyan]")
+        _run_kali_attack_engine(target, deep, opts["use_tools"])
         rprint("")
         return
 
     rprint("")
     _render_report(render_report(result))
+
+def _run_kali_attack_engine(target: str, deep: bool, use_tools: bool) -> bool:
+    """Deterministic fallback: run exploitation codes/kali_attack.py as a subprocess.
+
+    Pure Python stdlib, no LLM, no API key, no model restrictions. Runs real
+    Kali tools (nmap/nikto/nuclei/sqlmap/...) and active probes, writes a
+    report, and prints the findings. Returns False only if the engine is
+    missing or crashes.
+    """
+    import json
+    import subprocess
+
+    engine = ROOT / "exploitation codes" / "kali_attack.py"
+    if not engine.exists():
+        rprint(f"  [bold red]Engine missing:[/bold red] {engine}")
+        return False
+    argv = [sys.executable, str(engine), target]
+    if deep:
+        argv.append("--deep")
+    if not use_tools:
+        argv.append("--no-tools")
+    argv += ["--out", "kali_attack_report.md", "--json", "kali_attack_report.json"]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=600,
+                              errors="replace")
+    except Exception as exc:
+        rprint(f"  [bold red]kali_attack engine failed:[/bold red] {type(exc).__name__}: {exc}")
+        return False
+    lines = [ln for ln in (proc.stdout or "").strip().splitlines() if ln.strip()]
+    if lines:
+        rprint(f"  [cyan]kali_attack engine:[/cyan] {lines[-1]}")
+    try:
+        data = json.loads(Path("kali_attack_report.json").read_text(encoding="utf-8"))
+    except Exception:
+        rprint("  [yellow]Engine report JSON unreadable — see kali_attack_report.md.[/yellow]")
+        return True
+    findings = data.get("findings", [])
+    if not findings:
+        rprint("  [yellow]Engine found no evidence — no findings invented.[/yellow]")
+        return True
+    rprint(f"  [bold]Engine findings ({len(findings)}):[/bold]")
+    for f in findings[:30]:
+        rprint(f"    [{f.get('severity', '?')}] {f.get('title', f.get('id', '?'))} — {f.get('url', '')}")
+    if len(findings) > 30:
+        rprint(f"    ... and {len(findings) - 30} more (see kali_attack_report.md)")
+    return True
 
 
 def _show_models_menu(cfg: dict, orchestrator) -> None:

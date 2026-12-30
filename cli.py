@@ -2688,6 +2688,16 @@ async def main() -> None:
     # Load / initialize config
     cfg = initialize_from_env()
 
+    # NO-LLM attack path: if a one-shot attack was passed, run the
+    # deterministic engine immediately — no provider, no API key, no model.
+    if args.objective and args.objective.strip().lower().startswith(("attack ", "/attack ", "autoattack ", "attack-file ")):
+        _obj = args.objective.strip()
+        if _obj.lower().startswith("attack-file"):
+            await _run_attack_file_cli(_obj.split(None, 1)[1] if " " in _obj else "", None)
+        else:
+            await _run_live_attack(_obj.split(" ", 1)[1].strip() if " " in _obj else (args.target or "localhost"))
+        return
+
     # Run setup wizard if no active provider is configured or --setup flag
     env_active = os.environ.get("ACTIVE_PROVIDER", "").strip().lower()
     needs_gemini_key = (

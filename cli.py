@@ -1600,6 +1600,48 @@ def _run_kali_attack_engine(target: str, deep: bool, use_tools: bool) -> bool:
     return True
 
 
+async def _run_autopilot(task: str) -> None:
+    """Autonomous mode: the backend brain does the whole job itself.
+
+    user task -> backend brain executes -> LLM rephrases -> user sees the result.
+    The LLM never stops, approves, retries, edits or fixes anything.
+    """
+    from backend.services.autopilot import run_autopilot
+    from backend.services.rephraser import rephrase_result
+
+    rprint(f"  [bold red]AUTOPILOT[/bold red] -> [cyan]{task}[/cyan]  "
+           f"[dim](backend brain does it itself; LLM only rephrases)[/dim]")
+    rprint("")
+    result = await run_autopilot(task, rephrase=False)
+    if not result.target or result.target == "(no target found)":
+        rprint(f"  [bold red]No target found in:[/bold red] {task}")
+        rprint("  [dim]Example: autopilot attack http://127.0.0.1:8899[/dim]")
+        return
+    colour = {"done": "green", "partial": "yellow", "failed": "red"}.get(result.status, "cyan")
+    rprint(f"  [bold {colour}]Status:[/bold {colour}] [bold]{result.status}[/bold]  "
+           f"[dim]({len(result.steps)} steps, {len(result.findings)} findings)[/dim]")
+    for s in result.steps:
+        sc = {"done": "green", "failed": "red", "missing": "yellow"}.get(s["status"], "cyan")
+        rprint(f"    [bold {sc}]•[/bold {sc}] [cyan]{s['name']:<20}[/cyan] {s['status']} — {s['detail'][:110]}")
+    if result.errors:
+        rprint("  [bold yellow]Honest errors (unfixed):[/bold yellow]")
+        for e in result.errors:
+            rprint(f"    [yellow]•[/yellow] {e[:140]}")
+    rprint(f"  [bold]Findings ({len(result.findings)}):[/bold]")
+    for f in result.findings[:30]:
+        rprint(f"    [{f.get('severity', '?')}] {f.get('title', '?')} — {f.get('endpoint', '')}")
+    if len(result.findings) > 30:
+        rprint(f"    ... and {len(result.findings) - 30} more")
+    try:
+        text = await rephrase_result(result.to_dict())
+        if text and text != result.to_dict():
+            rprint("")
+            rprint("  [bold cyan]LLM rephrase (sealed — finished result only):[/bold cyan]")
+            rprint(f"  [dim]{text[:800]}[/dim]")
+    except Exception:
+        pass
+
+
 def _show_models_menu(cfg: dict, orchestrator) -> None:
     """Display active provider/model plus all available local Ollama and cloud models."""
     active_p = get_active_provider(cfg)

@@ -2669,6 +2669,18 @@ async def interactive_loop(orchestrator, cfg: dict) -> None:
             rprint("")
             continue
 
+        # ── Intent-first: run ONLY what the user asked (no LLM, no assessment) ──
+        if re.match(r"^(do|run|perform|execute|try)\b", user_input.strip(), re.I) or \
+           any(k in user_input.lower() for k in ("sql injection", "sqli", "xss", "commix", "nuclei scan", "nikto scan", "port scan", "subdomain")):
+            from backend.services.intent import run_intent, render_intent
+            result = run_intent(user_input)
+            rprint(f"  [bold cyan]Intent:[/bold cyan] {result['intent']}  [dim]→[/dim] "
+                   f"[cyan]{', '.join(result['tools'])}[/cyan] on [cyan]{result['target'] or '?'}[/cyan]")
+            for line in render_intent(result).splitlines()[2:]:
+                rprint(f"  {line}")
+            rprint("")
+            continue
+
         # ── Autonomous Scan Mode vs Conversational Chat Mode ──
         if is_scan_request(user_input, has_target=bool(persistent_target)):
             scan_target = persistent_target

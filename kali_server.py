@@ -1,4 +1,4 @@
-"""Kali AI - Hexstrike-style Flask REST API server.
+"""Kali AI - REST API server.
 
 One route per registry tool (150+ endpoints, data-driven) plus system,
 health, tools and workflow routes. Runs the real Kali binaries via
@@ -17,7 +17,7 @@ from typing import Any
 
 from flask import Flask, jsonify, request
 
-from hexstrike_registry import TOOLS, CATEGORIES
+from kali_registry import TOOLS, CATEGORIES
 
 app = Flask(__name__)
 _jobs: dict[str, dict[str, Any]] = {}
@@ -94,7 +94,7 @@ def job_status(job_id: str):
     return jsonify({"success": True, **job})
 
 # ---------------------------------------------------------------------------
-# System / discovery routes (Hexstrike-style)
+# System / discovery routes
 # ---------------------------------------------------------------------------
 
 @app.route("/api/health", methods=["GET"])
@@ -203,8 +203,8 @@ def workflow(name: str):
                     "results": results, "completed": len(results)})
 
 def main() -> None:
-    port = int(os.environ.get("HEXSTRIKE_PORT", "8888"))
-    host = os.environ.get("HEXSTRIKE_HOST", "127.0.0.1")
+    port = int(os.environ.get("KALIAI_PORT", "8888"))
+    host = os.environ.get("KALIAI_HOST", "127.0.0.1")
     app.run(host=host, port=port, threaded=True)
 
 if __name__ == "__main__":

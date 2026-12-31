@@ -1,4 +1,4 @@
-"""Hexstrike-style tool registry — ONE table drives the server and the MCP client.
+"""Kali AI tool registry — ONE table drives the server and the MCP client.
 
 Each entry: id, category, binary, description, params, argv builder, parser.
 The Flask server exposes one route per tool; the MCP client generates one

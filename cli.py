@@ -550,7 +550,7 @@ def print_tools(registry) -> None:
 # ─── Help ────────────────────────────────────────────────────────
 def print_help() -> None:
     if HAS_RICH:
-        console.rule("[bold cyan]KALI AI TERMINAL — HEXSTRIKE MODEL[/bold cyan]", style="cyan")
+        console.rule("[bold cyan]KALI AI TERMINAL — AUTOPILOT BRAIN[/bold cyan]", style="cyan")
         table = Table(box=box.SIMPLE, show_header=False, padding=(0,2))
         table.add_column("cmd",  style="cyan bold", no_wrap=True)
         table.add_column("desc", style="white")
@@ -639,7 +639,7 @@ def print_help() -> None:
                 table.add_row(cmd, desc)
         console.print(table)
     else:
-        print("─── KALI AI TERMINAL (HEXSTRIKE MODEL) ───")
+        print("─── KALI AI TERMINAL (AUTOPILOT BRAIN) ───")
         print("  help              Show this help")
         print("  tools             List registered tools")
         print("  target <host>     Set target host")

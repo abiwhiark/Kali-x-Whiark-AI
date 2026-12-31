@@ -1,4 +1,4 @@
-"""Kali AI - Hexstrike-style MCP client.
+"""Kali AI - MCP client.
 
 One generated @mcp.tool() per registry entry (data-driven, not 5,400 lines
 of hand-written wrappers). Each tool POSTs to the Flask server and returns
@@ -14,10 +14,10 @@ from typing import Any
 import requests
 from mcp.server.fastmcp import FastMCP
 
-from hexstrike_registry import TOOLS, CATEGORIES
+from kali_registry import TOOLS, CATEGORIES
 
-SERVER_URL = os.environ.get("HEXSTRIKE_SERVER_URL", "http://127.0.0.1:8888")
-mcp = FastMCP("Kali-AI-Hexstrike")
+SERVER_URL = os.environ.get("KALIAI_SERVER_URL", "http://127.0.0.1:8888")
+mcp = FastMCP("Kali-AI")
 
 
 def _post(path: str, payload: dict[str, Any] | None = None, timeout: int = 600) -> str:
@@ -52,8 +52,8 @@ for _entry in TOOLS.values():
 
 
 @mcp.tool()
-def hexstrike_health() -> str:
-    """Check the Hexstrike server is up and list installed tools."""
+def kali_health() -> str:
+    """Check the Kali AI server is up and list installed tools."""
     return _get("/api/health")
 
 
